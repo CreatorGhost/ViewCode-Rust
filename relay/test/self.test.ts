@@ -7,7 +7,7 @@ import { tokenCurrent } from "../src/policy.ts";
 import { isKnownRoute } from "../src/routes.ts";
 import {
   credentialExpired, deviceExpiry, handleSelf as route, hostAuthorized, isPairingCode, isSigningKey, MAX_PENDING_PAIRINGS, mayAdminister, mayPairAs, mayRevoke,
-  newSigningKey, offerPairing, PAIRING_TTL_MS, pairingVerdict, parsePairingOffer, redeemPairing, relayMode, selfConfigured, sha256Hex, signingKey, tokenLifetime,
+  newSigningKey, nextExpiryMs, offerPairing, PAIRING_TTL_MS, pairingVerdict, parsePairingOffer, REDEEM_AGAIN_MS, redeemer, redeemPairing, relayMode, selfConfigured, sha256Hex, signingKey, tokenLifetime,
   type AccountFetch, type KeyCache, type PairingRow, type PairingStore, type SelfEnv,
 } from "../src/self.ts";
 import { verifyToken } from "../src/token.ts";
@@ -29,7 +29,7 @@ function memoryStore(): PairingStore & { rows: Map<string, PairingRow> } {
     rows,
     get: (hash) => rows.get(hash),
     insert: (row) => void rows.set(row.code_hash, { ...row }),
-    markUsed: (hash, at) => { const row = rows.get(hash); if (row) row.used_at = at; },
+    markUsed: (hash, at, by) => { const row = rows.get(hash); if (row) { row.used_at = at; row.used_by = by; } },
     prune: (before) => { for (const [hash, row] of rows) if (row.expires_at < before) rows.delete(hash); },
     pending: (now) => [...rows.values()].filter((row) => row.used_at === null && row.expires_at > now).length,
     cancel: () => { for (const [hash, row] of rows) if (row.used_at === null) rows.delete(hash); },
@@ -65,8 +65,11 @@ function fakeAccount(clock: { now: number }) {
     }
     if (path === "/internal/self/pair") {
       const { codeHash, device } = (await request.json()) as { codeHash: string; device: { id: string; publicKey: string } };
-      if (!mayPairAs(devices.get(device.id))) return reply({ error: "device key changed" }, 409);
-      if (redeemPairing(store, codeHash, clock.now) !== "ok") return reply({ error: "pairing code is not valid or has expired" }, 401);
+      const existing = devices.get(device.id);
+      if (!mayPairAs(existing) || (existing !== undefined && existing.public_key !== device.publicKey)) return reply({ error: "device key changed" }, 409);
+      const verdict = redeemPairing(store, codeHash, clock.now, redeemer(device));
+      if (verdict === "again") return existing ? reply({ ok: true, gen: existing.gen, expiresAt: existing.expires_at }) : reply({ error: "pairing code is not valid or has expired" }, 401);
+      if (verdict !== "ok") return reply({ error: "pairing code is not valid or has expired" }, 401);
       return register(device, 0, deviceExpiry(nowS));
     }
     // An authenticated route: the Worker has already checked the token and named the device.
@@ -169,10 +172,13 @@ test("pairing: one use, five minutes, and the relay never stores the code itself
   assert.deepEqual([claims?.acct, claims?.dev, claims?.exp], ["self", PHONE_ID, 1000 + SELF_DEVICE_TTL_SECONDS]);
   assert.equal(account.devices.get(PHONE_ID)?.admin, 0);
 
-  // Replay of the used code, by the same phone or another device.
-  for (const device of [phone, { ...phone, id: "9b2d0e3f-6c7a-4b4c-8d9e-2f3a4b5c6d7e" }]) {
+  // The same phone redeeming again (its reply was lost) gets its credential again, ending when the first one does.
+  const again = await body(await pair(vector.relayCode, phone));
+  assert.equal((await verifyToken(account.key, again.token, 1001))?.exp, 1000 + SELF_DEVICE_TTL_SECONDS);
+  // Replay of the used code by another device, or by the same id with another key.
+  for (const device of [{ ...phone, id: "9b2d0e3f-6c7a-4b4c-8d9e-2f3a4b5c6d7e" }, { ...phone, publicKey: key(9) }]) {
     const replay = await pair(vector.relayCode, device);
-    assert.deepEqual([replay.status, await body(replay)], [401, { error: "pairing code is not valid or has expired" }]);
+    assert.equal(replay.status, device.id === PHONE_ID ? 409 : 401);
   }
   assert.equal(account.devices.size, 1);
   // The same hash cannot be offered again to revive it.
@@ -195,6 +201,9 @@ test("pairing: one use, five minutes, and the relay never stores the code itself
   assert.equal((await handleSelf(call("/v1/self/pairings", { secret: HOST_SECRET, method: "DELETE" }), ENV, account.fetch, clock.now)).status, 200);
   assert.equal(account.store.pending(clock.now), 0);
   assert.equal(pairingVerdict(account.store.get(vector.relayCodeHash), clock.now), "used");
+  assert.equal((await pair(vector.relayCode, { ...phone, id: "9b2d0e3f-6c7a-4b4c-8d9e-2f3a4b5c6d7e" })).status, 401);
+  // The phone's own repeat is honoured only for a while after the code's expiry.
+  clock.now = 1_000_000 + PAIRING_TTL_MS + REDEEM_AGAIN_MS;
   assert.equal((await pair(vector.relayCode)).status, 401);
 });
 
@@ -202,11 +211,17 @@ test("pairing rules on their own", () => {
   const store = memoryStore();
   const row = parsePairingOffer({ codeHash: "a".repeat(64), ttlSeconds: 300 }, 1000) as PairingRow;
   assert.deepEqual(row, { code_hash: "a".repeat(64), expires_at: 1000 + PAIRING_TTL_MS, used_at: null });
-  assert.equal(redeemPairing(store, row.code_hash, 1000), "unknown");
+  const me = redeemer(phone), other = redeemer({ ...phone, id: "9b2d0e3f-6c7a-4b4c-8d9e-2f3a4b5c6d7e" });
+  assert.equal(redeemPairing(store, row.code_hash, 1000, me), "unknown");
   assert.equal(offerPairing(store, row, 1000), null);
   assert.equal(pairingVerdict(store.get(row.code_hash), row.expires_at), "expired");
-  assert.equal(redeemPairing(store, row.code_hash, row.expires_at - 1), "ok");
-  assert.equal(redeemPairing(store, row.code_hash, row.expires_at - 1), "used");
+  assert.equal(redeemPairing(store, row.code_hash, row.expires_at - 1, me), "ok");
+  // Spent: the same device may repeat it for a while after expiry (idempotent), nobody else ever.
+  assert.equal(redeemPairing(store, row.code_hash, row.expires_at - 1, other), "used");
+  assert.equal(redeemPairing(store, row.code_hash, row.expires_at - 1, me), "again");
+  assert.equal(redeemPairing(store, row.code_hash, row.expires_at + REDEEM_AGAIN_MS - 1, me), "again");
+  assert.equal(redeemPairing(store, row.code_hash, row.expires_at + REDEEM_AGAIN_MS, me), "used");
+  assert.equal(pairingVerdict(store.get(row.code_hash), row.expires_at - 1), "used", "without a redeemer a spent code is used");
   assert.equal(isPairingCode("a".repeat(43)), true);
   assert.equal(isPairingCode("a".repeat(44)), false);
   // Old rows go once they can no longer matter.
@@ -349,4 +364,10 @@ test("the signing key is the deployment's own: made once, cached per isolate, ke
     (socket, code, reason) => closed.push(`${socket}:${code}:${reason}`),
   );
   assert.deepEqual([closed, [...stored]], [["a:4001:signed out", "b:4001:signed out"], [[SIGNING_KEY, "cd".repeat(32)]]]);
+});
+
+test("the object's alarm is set for the earliest pairing still to end", () => {
+  assert.equal(nextExpiryMs([], 10), null);
+  assert.equal(nextExpiryMs([{ expires_at: 0 }], 10), null, "the desktop's row has no end");
+  assert.equal(nextExpiryMs([{ expires_at: 0 }, { expires_at: 50 }, { expires_at: 20 }, { expires_at: 5 }], 10), 20_000, "ended rows are left to expire()");
 });
