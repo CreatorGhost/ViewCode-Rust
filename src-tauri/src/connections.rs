@@ -24,7 +24,7 @@ const MAX_NAME: usize = 60;
 // on task deletion if this ever matters.
 const MAX_TASKS: usize = 5000;
 const PROVIDERS: &[&str] = &[
-    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes",
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "pi", "deepseek", "commandcode", "cline", "kilo", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,15 @@ struct Runtime {
     data: Snapshot,
 }
 static CONFIG: OnceLock<Mutex<Runtime>> = OnceLock::new();
+
+/// Harness ids that have a named connection: the profile was set up to use them
+/// (`launch_gate`'s upgrade rule).
+pub(crate) fn providers_in_use() -> Vec<String> {
+    CONFIG
+        .get()
+        .and_then(|config| config.lock().ok().map(|runtime| runtime.data.connections.iter().map(|connection| connection.provider.clone()).collect()))
+        .unwrap_or_default()
+}
 
 pub fn setup(dir: &Path) -> Result<()> {
     let path = dir.join("connections.json");

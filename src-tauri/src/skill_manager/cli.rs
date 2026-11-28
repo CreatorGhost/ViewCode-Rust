@@ -157,6 +157,7 @@ pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
         "github-copilot" => "github-copilot",
         "commandcode" => "command-code",
         "devin" => "devin",
+        "cursor" => "cursor",
         "grok" => "grok",
         "hermes" => "hermes-agent",
         "zcode" => "zcode",
@@ -366,7 +367,7 @@ pub(super) fn run(
     let path = crate::providers::tool_path("npx")
         .ok_or("Install Node.js to add skills (npx was not found).")?;
     // Reuse the launcher to resolve Windows npm shims without invoking a shell.
-    let mut command = crate::providers::command(&path)
+    let mut command = crate::providers::tool_command(&path)
         .map_err(|error| {
             if error.to_lowercase().contains("node") {
                 "Install Node.js to add skills.".to_string()

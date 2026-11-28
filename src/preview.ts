@@ -176,8 +176,44 @@ const previewPrivacy = () => ({ off: previewTelemetryOff, harnesses: [
 // Provider environment in the preview lives in memory so the Settings UI can be tested in a browser.
 const previewEnvState = { global: [] as [string, string][], providers: {} as Record<string, [string, string][]>, useGlobal: {} as Record<string, boolean> };
 const previewEnvNames = (vars: [string, string][]) => vars.map(([name]) => name);
+/** `?gate=fresh`: nothing enabled, first run pending. `?gate=managed`: a managed computer whose
+ * policy blocks Codex and allows only Claude Code and OpenCode. Otherwise every sample harness
+ * is enabled and no choice is pending, as before the gate existed. */
+const gateScenario = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('gate') : null;
+const gatePolicy = gateScenario === 'managed' ? { blocked: ['codex'], pinned: ['claude', 'opencode'] } : { blocked: [] as string[], pinned: null as string[] | null };
+let gateEnabled: Set<string> | null = gateScenario === 'fresh' || gateScenario === 'managed' ? new Set() : null;
+let gateFirstRunPending = gateScenario === 'fresh' || gateScenario === 'managed';
+const gateLocked = (id: string) => gatePolicy.blocked.includes(id) ? 'blocked' : gatePolicy.pinned && !gatePolicy.pinned.includes(id) ? 'notAllowed' : undefined;
+const gateOn = (id: string) => !gateLocked(id) && (gateEnabled === null || gateEnabled.has(id));
+function previewLaunchGate(): Record<string, unknown> {
+  const harnesses = providers.map(provider => ({ id: provider.id, name: provider.name, installed: provider.installed, path: provider.path, enabled: gateOn(provider.id), changeable: !gateLocked(provider.id), ...(gateLocked(provider.id) ? { locked: gateLocked(provider.id) } : {}), suggested: false }));
+  const managed = gateScenario === 'managed';
+  return { enabled: harnesses.filter(harness => harness.enabled).map(harness => harness.id), firstRunPending: gateFirstRunPending, managed, managedEvidence: managed ? ['Managed preferences are installed (/Library/Managed Preferences).'] : [], strict: managed, policySource: managed ? '/Library/Application Support/ViewCode/policy.json' : null, policyProblem: null, pinned: gatePolicy.pinned, blocked: gatePolicy.blocked, harnesses };
+}
+function previewGateChange(args: any, firstRun: boolean): Record<string, unknown> {
+  ((window as any).__launchGateCalls ??= []).push(firstRun ? { command: 'launch_gate_complete_first_run', enabled: args.enabled } : { command: 'launch_gate_set_enabled', harness: args.harness, enabled: args.enabled });
+  const refuse = (id: string) => { const locked = gateLocked(id), name = providers.find(provider => provider.id === id)?.name ?? id; if (locked) throw new Error(locked === 'blocked' ? `${name} is blocked by your organization, so it was not started.` : `${name} is not one of the agents your organization allows, so it was not started.`); };
+  if (firstRun) {
+    if (!gateFirstRunPending) throw new Error('The agents were already chosen. Change them in Settings → Providers.');
+    (args.enabled as string[]).forEach(refuse);
+    gateEnabled = new Set(args.enabled as string[]);
+  } else {
+    gateEnabled ??= new Set(providers.map(provider => provider.id));
+    if (args.enabled) { refuse(args.harness); gateEnabled.add(args.harness); } else gateEnabled.delete(args.harness);
+  }
+  gateFirstRunPending = false;
+  const next = previewLaunchGate();
+  emit('launch-gate-changed', next);
+  return next;
+}
+/** Keep awake: on by default; `?gate=managed` is a policy that turns it off; `?keepawake=unsupported` is a platform with nothing to hold. */
+let keepAwakeEnabled = true;
+const previewKeepAwake = () => { const permitted = gateScenario !== 'managed', supported = typeof location === 'undefined' || new URLSearchParams(location.search).get('keepawake') !== 'unsupported'; return { enabled: keepAwakeEnabled, permitted, supported, active: false, turns: 0 }; };
+/** The sample harnesses as discovery reports them: one that is not enabled is not usable. */
+const previewProviders = () => providers.map(provider => ({ ...provider, present: provider.installed, enabled: gateOn(provider.id), installed: provider.installed && gateOn(provider.id) }));
 function previewProviderConfiguration(): Record<string, unknown> {
   return {
+    launchGate: previewLaunchGate(),
     executablePaths: {}, claudeConnectionMode: previewClaudeMode,
     globalEnvironment: previewEnvNames(previewEnvState.global),
     environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvNames(vars)])),
@@ -250,6 +286,7 @@ const providers: Provider[] = [
   { id: 'devin', name: 'Devin CLI', installed: true, path: '/sample/bin/devin', version: 'devin 3000.11.216 (sample)', models: [] },
   { id: 'zcode', name: 'ZCode', installed: true, path: '/sample/bin/zcode', version: '3.16.3', models: [] },
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
+  { id: 'cursor', name: 'Cursor', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.01 (sample)', models: [] },
 ];
 // Mirrors providers::mimo::ENDPOINTS; the native side is the authority.
 const previewMimoEndpoints = [
@@ -334,6 +371,23 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     ['glm-5-2', 'GLM-5.2 High', ['none', 'high', 'max'], 'high'],
     ['fusion-claude-opus-5-5-medium-sidekick-swe-2-medium', 'Fusion (Claude Opus 5.5 Medium + SWE-2 Medium)', ['low', 'medium', 'high', 'xhigh', 'max'], 'medium'],
   ] as [string, string, string[], string][]).map(([id, name, efforts, effort]) => ({ id, name, description: id === 'glm-5-2' ? 'Text only' : '', reasoningEfforts: efforts.map(value => ({ id: value, name: value === 'xhigh' ? 'Extra high' : value[0].toUpperCase() + value.slice(1), description: '' })), ...(effort ? { defaultReasoningEffort: effort } : {}) })),
+  // The shape `cursor/list_available_models` gives: base models, each listed once per
+  // combination of its own options, with the efforts of its reasoning option.
+  cursor: (() => {
+    const efforts = (ids: string[]) => ids.map(id => ({ id, name: id === 'extra-high' ? 'Extra High' : id[0].toUpperCase() + id.slice(1), description: '' }));
+    const gpt = efforts(['none', 'low', 'medium', 'high', 'extra-high']), opus = efforts(['low', 'medium', 'high']);
+    return [
+      { id: 'default', name: 'Auto', description: 'Cursor picks the model' },
+      { id: 'composer-2[fast=false]', name: 'Composer 2', description: 'Fast: false' },
+      { id: 'composer-2[fast=true]', name: 'Composer 2 · Fast', description: 'Fast: true' },
+      { id: 'gpt-5.4[context=272k,fast=false]', name: 'GPT-5.4', description: 'Context: 272k, Fast: false', reasoningEfforts: gpt, defaultReasoningEffort: 'medium', contextWindow: 272000 },
+      { id: 'gpt-5.4[context=272k,fast=true]', name: 'GPT-5.4 · Fast', description: 'Context: 272k, Fast: true', reasoningEfforts: gpt, defaultReasoningEffort: 'medium', contextWindow: 272000 },
+      { id: 'gpt-5.4[context=1m,fast=false]', name: 'GPT-5.4 · 1M', description: 'Context: 1m, Fast: false', reasoningEfforts: gpt, defaultReasoningEffort: 'medium', contextWindow: 1000000 },
+      { id: 'gpt-5.4[context=1m,fast=true]', name: 'GPT-5.4 · 1M · Fast', description: 'Context: 1m, Fast: true', reasoningEfforts: gpt, defaultReasoningEffort: 'medium', contextWindow: 1000000 },
+      { id: 'claude-opus-4-6[thinking=true]', name: 'Opus 4.6', description: 'Thinking: true', reasoningEfforts: opus, defaultReasoningEffort: 'medium' },
+      { id: 'claude-opus-4-6[thinking=false]', name: 'Opus 4.6 · Thinking off', description: 'Thinking: false', reasoningEfforts: opus, defaultReasoningEffort: 'medium' },
+    ];
+  })(),
   hermes: [
     { id: 'default', name: 'Default model', description: 'Uses the model configured in Hermes (~/.hermes/config.yaml).' },
     { id: 'nous/hermes-3-llama-3.1-405b', name: 'Hermes 3 Llama 3.1 405B', description: 'Flagship open-weights model fine-tuned by Nous Research.' },
@@ -1747,6 +1801,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
           message: 'Balance CNY 110.00 (granted 10.00, topped up 100.00).' };
         break;
       }
+      if (provider === 'cursor') {
+        // What `cursor-agent about` gives: the account and plan, no limits. A sample address.
+        result = { provider, status: 'unsupported', checkedAt: Date.now(), stale: false, email: 'you@example.com', plan: 'Pro', windows: [], source: null,
+          message: 'Cursor shows plan usage on its dashboard; the CLI\'s ACP server does not report limits.', dashboardUrl: 'https://cursor.com/dashboard' };
+        break;
+      }
       // A named connection gets its own sample: the first has used its whole week (held until previewHoldUntil), the
       // second is near its 5-hour limit, a third is light and a new one fresh.
       const ownIndex = args.connection ? previewConnections.connections.filter(item => item.provider === provider).findIndex(item => item.id === args.connection) : -1;
@@ -2088,7 +2148,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = reordered.map(taskSummary); break;
     }
     case 'get_task': result = settleDraft(session(args.sessionId)); break;
-    case 'list_providers': result = args.deviceId ? remoteProviders() : providers; break;
+    case 'list_providers': result = args.deviceId ? remoteProviders() : previewProviders(); break;
+    case 'keep_awake_state': result = previewKeepAwake(); break;
+    case 'keep_awake_set_enabled': ((window as any).__keepAwakeCalls ??= []).push(args.enabled); keepAwakeEnabled = Boolean(args.enabled); result = previewKeepAwake(); emit('keep-awake-changed', result); break;
+    case 'launch_gate_state': result = previewLaunchGate(); break;
+    case 'launch_gate_set_enabled': result = previewGateChange(args, false); break;
+    case 'launch_gate_complete_first_run': result = previewGateChange(args, true); break;
     case 'provider_check_connection': result = { installed: true, acpReady: true, sessionReady: true, state: 'ready', message: 'Sample connection check. No prompt sent.' }; break;
     case 'list_slash_commands': result = slashCatalog(session(args.sessionId).provider); break;
     case 'resolve_slash_command': result = resolveSlash(session(args.sessionId).provider, String(args.text)); break;
@@ -2518,7 +2583,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // Any picked or pasted image becomes a small PNG id; the thumbnail is a yellow swatch.
       if (!args.path && !args.dataUrl) throw new Error('Choose an image to attach.');
       const name = String(args.name || String(args.path ?? '').split('/').pop() || 'Image.png');
-      if (/\.(svg|gif|heic)$/i.test(name)) throw new Error('Choose a PNG, JPEG or WebP image. HEIC, GIF and SVG are not supported yet.');
+      if (/\.(svg|gif)$/i.test(name)) throw new Error('Choose a PNG, JPEG or WebP image. GIF and SVG are not supported yet.');
       result = { id: crypto.randomUUID(), name, width: 1280, height: 800, thumbnail: String(args.dataUrl ?? '').startsWith('data:image/png') ? args.dataUrl : 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' };
       break;
     }
@@ -2550,6 +2615,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         let path = input.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/, '').replace(/^\.\//, '');
         if (path.startsWith('file://')) { try { path = decodeURIComponent(new URL(path).pathname); } catch { return []; } }
         if (root && path.startsWith(root + '/')) path = path.slice(root.length + 1);
+        // An image outside the project opens in the image viewer (native: `external_image`).
+        else if (path.startsWith('/') && /\.(png|jpe?g|gif|webp|avif|svg|ico)$/i.test(path) && !/missing/i.test(path)) return [{ input, path, previewable: true, external: true }];
         const matches = previewWorkspaceFiles.filter(file => file === path || (!path.includes('/') && file.endsWith('/' + path)));
         return matches.length === 1 ? [{ input, path: matches[0], previewable: isPreviewableFile(matches[0]) }] : [];
       }); break;
@@ -2558,6 +2625,19 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const path = String(args.path);
       if (!previewWorkspaceFiles.includes(path) || !isPreviewableFile(path)) throw new Error('This file cannot be previewed in the browser.');
       result = { path, name: path.split('/').pop(), url: 'http://127.0.0.1:4179/preview/' + encodeURIComponent(args.sessionId ?? args.projectId) + '/' + path.split('/').map(encodeURIComponent).join('/') }; break;
+    }
+    // Images a reply shows (native: chat_images.rs). Any image file on this computer, inside or
+    // outside the project; a name containing "missing" is a file that is gone, "large" a big one.
+    case 'chat_image': {
+      const path = String(args.path ?? ''), name = path.split(/[\\/]/).pop() || 'Image';
+      if (!/\.(png|jpe?g|gif|webp|avif|svg|ico)$/i.test(name)) throw new Error('Only PNG, JPEG, GIF, WebP, AVIF, SVG and ICO images can be shown.');
+      if (/missing/i.test(name)) throw new Error('Image unavailable. The file may have been moved or deleted.');
+      const [width, height] = /large/i.test(name) ? [2400, 1600] : [640, 360];
+      const label = name.replace(/[<>&"']/g, '');
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 640 360"><rect width="640" height="360" fill="#20242b"/><rect x="24" y="24" width="592" height="40" rx="8" fill="#2d333d"/><rect x="24" y="84" width="180" height="252" rx="8" fill="#2a2f38"/><rect x="224" y="84" width="392" height="120" rx="8" fill="#31506b"/><rect x="224" y="224" width="186" height="112" rx="8" fill="#2a2f38"/><rect x="430" y="224" width="186" height="112" rx="8" fill="#2a2f38"/><text x="44" y="50" fill="#d7dbe2" font-family="sans-serif" font-size="16">${label}</text></svg>`;
+      const root = (args.sessionId ? session(args.sessionId).worktreePath : undefined) || projects.find(project => project.id === args.projectId)?.path || '';
+      result = { url: `data:image/svg+xml;base64,${btoa(svg)}`, name, path: /^(?:\/|[a-z]:[\\/])/i.test(path) ? path : `${root}/${path.replace(/^\.\//, '')}`, scaled: /large/i.test(name) };
+      break;
     }
     case 'workspace_image': {
       // A drawn stand-in for any workspace image a question shows.

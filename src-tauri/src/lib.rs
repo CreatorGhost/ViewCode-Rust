@@ -15,6 +15,7 @@ mod bots;
 mod chats;
 mod browser;
 mod child_env;
+mod chat_images;
 mod checks;
 mod code_search;
 mod connections;
@@ -81,12 +82,15 @@ mod usage_keychain;
 mod usage_ledger;
 mod workspace;
 mod jj;
+mod keep_awake;
+mod launch_gate;
 mod tray;
 mod headless;
 mod headless_bots;
 
 pub use usage_keychain::handle_usage_keychain_helper;
 pub use cloud_agents::handle_cloud_bridge;
+pub use providers::mcp_bridge::handle_mcp_bridge;
 pub use headless::handle as handle_serve;
 pub use voice::local::handle_speech_worker;
 
@@ -1643,6 +1647,9 @@ fn prepare_task_run_in_project(
     if admission.cloud_attach {
         return prepare_cloud_attach(&store, &mut agents, session, tx, stopped);
     }
+    // Every way a turn starts ends here (the composer, a schedule, a bot, a team role, another
+    // computer): a harness that is not enabled is refused before anything is saved or started.
+    launch_gate::allow(&session.provider)?;
     if admission.goal.is_some() && session.provider != "codex" {
         return Err(
             "Goals require the Codex harness. The task provider changed before it started.".into(),
@@ -2763,6 +2770,7 @@ pub(crate) async fn local_providers(force: bool) -> Vec<providers::ProviderInfo>
         providers::acp_catalog::invalidate("devin");
         providers::acp_catalog::invalidate("zcode");
         providers::acp_catalog::invalidate("hermes");
+        providers::acp_catalog::invalidate("cursor");
     }
     tauri::async_runtime::spawn_blocking(providers::discover)
         .await
@@ -3642,6 +3650,19 @@ async fn workspace_image(
     blocking(move || workspace::image_data_url(&root, &path)).await
 }
 
+/// An image an agent's reply refers to, for the transcript and the image viewer. Relative
+/// paths come from the task's checkout; the rule for everything else is in `chat_images`.
+#[tauri::command]
+async fn chat_image(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    path: String,
+) -> Result<chat_images::ChatImage> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    blocking(move || chat_images::load(&root, &path)).await
+}
+
 #[tauri::command]
 async fn remote_resubscribe(app: tauri::AppHandle) -> Result<()> {
     remote::mirror::subscribe_soon(&app);
@@ -3999,6 +4020,9 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     if let Err(error) = store.discard_empty_drafts() {
         eprintln!("Could not clear unsent new tasks: {error}");
     }
+    // Before anything below can start an agent: until this loads, the gate refuses everything.
+    launch_gate::setup(&dir, &store);
+    keep_awake::setup(&dir);
     app.manage(AppState {
         store: Arc::new(Mutex::new(store)),
         agents: Arc::new(Mutex::new(HashMap::new())),
@@ -4020,6 +4044,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     // Machine threads that settled while PandaCode was closed wake their idle tasks.
     remote::orchestrate::reconcile(app.handle());
     schedules::start(app.handle().clone());
+    launch_gate::watch(app.handle().clone());
     side_chat::start(app.handle().clone());
     Ok(dir)
 }
@@ -4071,6 +4096,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             providers::shutdown_all();
+            keep_awake::shutdown();
             // Let pending pipe EOFs finish persistence after a forced cleanup.
             for _ in 0..20 {
                 if agents.lock().map(|a| a.is_empty()).unwrap_or(true) {
@@ -4092,6 +4118,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         app.state::<vm::Vms>().shutdown();
         cloud::aws_screen::close(None);
         providers::shutdown_all();
+        keep_awake::shutdown();
     }
 }
 
@@ -4322,6 +4349,11 @@ pub fn run() {
                 cloud_agents::tasks::cloud_agent_set_claude_token,
                 remote::mirror::remote_repo_check,
                 provider_settings::provider_configuration,
+                launch_gate::launch_gate_state,
+                launch_gate::launch_gate_set_enabled,
+                launch_gate::launch_gate_complete_first_run,
+                keep_awake::keep_awake_state,
+                keep_awake::keep_awake_set_enabled,
                 connections::connections_list,
                 connections::connection_save,
                 connections::connection_delete,
@@ -4625,6 +4657,7 @@ pub fn run() {
                 progress::progress_thumb,
                 progress::progress_clear,
                 workspace_image,
+                chat_image,
                 resolve_workspace_files,
                 prepare_file_preview,
                 get_run_script,
