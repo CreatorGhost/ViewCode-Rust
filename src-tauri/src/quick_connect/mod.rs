@@ -9,7 +9,7 @@
 //! reaches the webview and is never logged. Nothing here runs a tool or touches the network
 //! until the user starts setup.
 mod node;
-mod pairing;
+pub(crate) mod pairing;
 mod process;
 mod setup;
 #[cfg(all(test, unix))]
@@ -85,15 +85,76 @@ pub(crate) fn setup(app: &tauri::AppHandle, dir: &std::path::Path) {
 
 /// After `remote::setup`: a computer whose relay token is gone (it expired while the app
 /// was closed) registers again with the host secret. Only when Quick connect is on.
+///
+/// Pairing codes live in this computer's memory, so a code shown before this launch can no
+/// longer be confirmed here; its copy on the relay is ended too, so a phone that scans it is
+/// told at once that the code is over instead of being left half paired.
 pub(crate) fn resume(app: &tauri::AppHandle) {
-    let relay = quick(app).lock().config.active_relay().cloned();
-    let Some(relay) = relay.filter(|_| !self_relay::attached(app)) else { return };
+    let Some(relay) = quick(app).lock().config.active_relay().cloned() else { return };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Some(secret) = host_secret() {
+        let Some(secret) = host_secret() else { return };
+        if !self_relay::attached(&app) {
             let _ = self_relay::attach(&app, &relay.url, &secret).await;
             emit(&app);
         }
+        if self_relay::attached(&app) && quick(&app).lock().ledger.waiting_until(chrono::Utc::now().timestamp()).is_none() {
+            let _ = self_relay::call(&relay.url, &secret, reqwest::Method::DELETE, "/v1/self/pairings", None).await;
+        }
+    });
+}
+
+/// How long to wait before the `attempt`-th try (from 0) to register with the relay again:
+/// 1 s, 2 s, 4 s… up to a minute, spread over 75–125 % (`random` in 0..1), as the socket does.
+pub(crate) fn reattach_wait(attempt: u32, random: f64) -> Duration {
+    let base = Duration::from_secs(1u64 << attempt.min(6)).min(Duration::from_secs(60));
+    base.mul_f64(0.75 + 0.5 * random.clamp(0.0, 1.0))
+}
+
+/// Whether a failed registration is final: the relay refused the host secret itself (it was
+/// replaced by another install, or the Worker was redeployed without it). Anything else (no
+/// network, the relay down) is tried again.
+pub(crate) fn reattach_final(error: &str) -> bool {
+    error == self_relay::REFUSED
+}
+
+static REATTACHING: AtomicBool = AtomicBool::new(false);
+
+/// The relay refused this computer's token (its registration was lost: the Worker's storage
+/// was reset, say). With the host secret this computer can register again on its own, so it
+/// does, with backoff, while Quick connect is on. A refused secret is final and says so:
+/// "Redeploy with a new secret".
+pub(crate) fn relay_signed_out(app: &tauri::AppHandle) {
+    if REATTACHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut attempt = 0;
+        loop {
+            let (relay, running) = {
+                let state = quick(&app);
+                let inner = state.lock();
+                (inner.config.active_relay().cloned(), inner.setup.is_running())
+            };
+            // Turned off, removed, set up again by hand, or already back: nothing to do.
+            let (Some(relay), Some(secret)) = (relay.filter(|_| !running), host_secret()) else { break };
+            if self_relay::attached(&app) {
+                break;
+            }
+            match self_relay::attach(&app, &relay.url, &secret).await {
+                Ok(()) => break,
+                Err(error) if reattach_final(&error) => {
+                    quick(&app).lock().setup = SetupState::Unreachable { problem: Problem::CredentialRejected, message: Problem::CredentialRejected.unreachable_message().into(), details: None };
+                    break;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(reattach_wait(attempt, (uuid::Uuid::new_v4().as_u128() % 1000) as f64 / 1000.0)).await;
+            attempt += 1;
+        }
+        REATTACHING.store(false, Ordering::SeqCst);
+        emit(&app);
     });
 }
 
@@ -303,9 +364,10 @@ pub(crate) fn is_host_code(code: &str) -> bool {
 }
 
 /// Host side of a Quick connect pairing: checks and spends the code a phone derived from
-/// the link shown here. Returns the scope that pairing grants.
-pub(crate) fn redeem_host_code(app: &tauri::AppHandle, code: &str, now: i64) -> Result<String> {
-    quick(app).lock().ledger.redeem(code, now).map_err(|_| "That pairing code is not valid or has expired.".to_string())
+/// the link shown here. Returns the scope that pairing grants, and whether `device` already
+/// spent it (a repeat after a lost reply, which grants nothing new).
+pub(crate) fn redeem_host_code(app: &tauri::AppHandle, code: &str, device: &str, now: i64) -> Result<(String, bool)> {
+    quick(app).lock().ledger.redeem(code, device, now).map(|redeemed| (redeemed.scope, redeemed.again)).map_err(|_| "That pairing code is not valid or has expired.".to_string())
 }
 
 /// A phone redeemed its pairing: remember it and tell the window.
@@ -461,6 +523,7 @@ pub async fn quick_connect_revoke_device(app: tauri::AppHandle, device_id: Strin
         Err(error) => return Err(error),
     }
     crate::remote::grants::forget(&app, &device_id);
+    quick(&app).lock().ledger.forget_device(&device_id);
     record(&app, Event::Revoked(device_id))?;
     Ok(status(&app))
 }
@@ -499,6 +562,20 @@ pub async fn quick_connect_set_legacy_connect_visible(app: tauri::AppHandle, vis
 mod tests {
     use super::*;
     use state::PAIRING_LIFETIME_MS;
+
+    #[test]
+    fn registering_again_backs_off_to_a_minute_and_stops_only_on_a_refused_secret() {
+        let s = Duration::from_secs;
+        assert_eq!(reattach_wait(0, 0.5), s(1));
+        assert_eq!(reattach_wait(1, 0.5), s(2));
+        assert_eq!(reattach_wait(5, 0.5), s(32));
+        assert_eq!(reattach_wait(6, 0.5), s(60));
+        assert_eq!(reattach_wait(40, 0.5), s(60), "capped, and no overflow");
+        assert_eq!((reattach_wait(3, 0.0), reattach_wait(3, 1.0)), (Duration::from_millis(6000), s(10)));
+        assert!(reattach_final(self_relay::REFUSED));
+        assert!(!reattach_final("Could not reach the relay. Check your connection."));
+        assert!(!reattach_final("The relay did not answer in time."));
+    }
 
     fn phone(id: &str, paired_at: i64) -> Device {
         Device { id: id.into(), name: "Phone".into(), platform: "ios".into(), fingerprint: "f".into(), scope: "full".into(), paired_at }

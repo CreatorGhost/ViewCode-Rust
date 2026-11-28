@@ -102,6 +102,10 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 # WKWebView and WebView2 hand pasted images over as files, so other targets skip it.
 arboard = { version = "3", features = ["wayland-data-control"] }
 
+[dev-dependencies]
+# Paused time for the relay socket's tests (src/remote/quick_connect_stream_tests.rs).
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

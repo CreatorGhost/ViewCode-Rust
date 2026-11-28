@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const ACCOUNT_LOGIN: &str = "Quick connect";
-const REFUSED: &str = "The relay did not accept this computer's secret. Redeploy with a new secret to fix it.";
+pub(crate) const REFUSED: &str = "The relay did not accept this computer's secret. Redeploy with a new secret to fix it.";
 
 /// Whether this computer is signed in to the shared, GitHub-based relay (not its own).
 pub(crate) fn shared_signed_in(app: &tauri::AppHandle) -> bool {

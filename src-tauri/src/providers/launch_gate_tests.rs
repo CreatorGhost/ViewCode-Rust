@@ -137,8 +137,10 @@ async fn never_starts(id: &str, reason: &str) {
     assert_eq!(result.unwrap_err(), refused);
     assert!(events.contains(&format!("error: {refused}")), "{events:?}");
     assert_eq!(admission(id).unwrap_err(), refused);
-    // A turn started from another computer.
+    // A turn started from another computer (a phone's new task or its next prompt), naming this one.
     assert!(crate::remote::require_installed(id).await.unwrap_err().starts_with(&refused));
+    let remote = crate::remote::admit_turn(id).unwrap_err();
+    assert!(remote.starts_with(&refused) && remote.contains(" (on ") && remote.ends_with(')'), "{remote}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

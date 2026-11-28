@@ -22,7 +22,7 @@ mod socket;
 mod start;
 /// The check a turn started from another computer passes first (`providers/launch_gate_tests.rs`).
 #[cfg(all(test, unix))]
-pub(crate) use start::require_installed;
+pub(crate) use start::{admit_turn, require_installed};
 
 pub(crate) use mirror::route;
 
@@ -296,6 +296,11 @@ fn sign_out_local(app: &tauri::AppHandle, used: Option<&str>) {
     orchestrate::links::signed_out(app);
     emit_status(app);
     emit_presence(app);
+    // The user's own relay refused this computer's token: with the host secret it can register
+    // again by itself (a deliberate turn-off or removal passes no token and stays off).
+    if used.is_some() && config::self_relay_active() {
+        crate::quick_connect::relay_signed_out(app);
+    }
 }
 
 /// Hooked into every agent event: forwards it to devices mirroring that task.

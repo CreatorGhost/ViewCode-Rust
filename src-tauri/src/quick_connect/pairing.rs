@@ -10,7 +10,9 @@
 //!   encrypted `pair.redeem` request. This ledger checks it, so a device is trusted here
 //!   only if it really scanned the code, whatever the relay says.
 //!
-//! A token is valid for five minutes and works once; cancelling it ends it early. Tokens,
+//! A token is valid for five minutes and works once; cancelling it ends it early. The device
+//! that spent a code may send it again (its reply was lost) and gets the same answer, without
+//! a second grant; nobody else can. Tokens,
 //! codes and links are never logged or printed (`Offer` has no `Debug`).
 use base64::Engine;
 use chacha20poly1305::aead::{rand_core::RngCore, OsRng};
@@ -107,6 +109,16 @@ struct Entry {
     scope: String,
     expires_at: i64,
     state: State,
+    /// The device that spent it, which may repeat it.
+    redeemed_by: Option<String>,
+}
+
+/// A code accepted from a device.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Redeemed {
+    pub scope: String,
+    /// The same device sent the code it already spent: nothing new is granted.
+    pub again: bool,
 }
 
 /// The pairings this computer has offered. In memory only: a restart ends them all, and
@@ -135,23 +147,34 @@ impl Ledger {
         }
         let token = new_token();
         let expires_at = now + TTL_SECONDS;
-        self.entries.push(Entry { host_code_hash: sha256_hex(&host_code(&token)), scope: scope.to_owned(), expires_at, state: State::Waiting });
+        self.entries.push(Entry { host_code_hash: sha256_hex(&host_code(&token)), scope: scope.to_owned(), expires_at, state: State::Waiting, redeemed_by: None });
         Ok(Offer { relay_code_hash: sha256_hex(&relay_code(&token)), token, expires_at })
     }
 
-    /// Checks a host code sent by a device and spends it. Returns the scope to grant.
-    pub(crate) fn redeem(&mut self, code: &str, now: i64) -> Result<String, Refusal> {
+    /// Checks a host code sent by `device` and spends it. Returns the scope to grant. The
+    /// device that spent it may send it again while the entry is kept (its reply was lost):
+    /// `again` then says nothing new is to be granted.
+    pub(crate) fn redeem(&mut self, code: &str, device: &str, now: i64) -> Result<Redeemed, Refusal> {
         // Digests are compared, so nothing about a stored code leaks through timing.
         let hash = sha256_hex(code);
         let entry = self.entries.iter_mut().find(|entry| entry.host_code_hash == hash).ok_or(Refusal::Unknown)?;
         match entry.state {
+            State::Used if entry.redeemed_by.as_deref() == Some(device) => Ok(Redeemed { scope: entry.scope.clone(), again: true }),
             State::Used => Err(Refusal::Used),
             State::Cancelled => Err(Refusal::Cancelled),
             State::Waiting if entry.expires_at <= now => Err(Refusal::Expired),
             State::Waiting => {
                 entry.state = State::Used;
-                Ok(entry.scope.clone())
+                entry.redeemed_by = Some(device.to_owned());
+                Ok(Redeemed { scope: entry.scope.clone(), again: false })
             }
+        }
+    }
+
+    /// A removed phone may not come back on the code it once spent.
+    pub(crate) fn forget_device(&mut self, device: &str) {
+        for entry in self.entries.iter_mut().filter(|entry| entry.redeemed_by.as_deref() == Some(device)) {
+            entry.redeemed_by = None;
         }
     }
 
@@ -202,15 +225,15 @@ mod tests {
         let code = host_code(&offer.token);
         // The token itself, the relay's code and its hash are not the host code.
         for wrong in [offer.token.as_str(), &relay_code(&offer.token), &offer.relay_code_hash, "", "123456"] {
-            assert_eq!(ledger.redeem(wrong, 1001), Err(Refusal::Unknown));
+            assert_eq!(ledger.redeem(wrong, "phone", 1001), Err(Refusal::Unknown));
         }
-        assert_eq!(ledger.redeem(&code, 1299), Ok("full".into()));
-        assert_eq!(ledger.redeem(&code, 1299), Err(Refusal::Used));
+        assert_eq!(ledger.redeem(&code, "phone", 1299), Ok(Redeemed { scope: "full".into(), again: false }));
+        assert_eq!(ledger.redeem(&code, "other", 1299), Err(Refusal::Used));
         assert_eq!(ledger.waiting_until(1299), None);
 
         let late = ledger.issue("view", 2000).unwrap();
-        assert_eq!(ledger.redeem(&host_code(&late.token), 2300), Err(Refusal::Expired));
-        assert_eq!(ledger.redeem(&host_code(&late.token), 2299), Ok("view".into()));
+        assert_eq!(ledger.redeem(&host_code(&late.token), "phone", 2300), Err(Refusal::Expired));
+        assert_eq!(ledger.redeem(&host_code(&late.token), "phone", 2299).map(|r| r.scope), Ok("view".into()));
         // Two offers never share a token.
         assert_ne!(ledger.issue("full", 3000).unwrap().token, ledger.issue("full", 3000).unwrap().token);
     }
@@ -220,10 +243,10 @@ mod tests {
         let mut ledger = Ledger::default();
         let used = ledger.issue("full", 0).unwrap();
         let waiting = ledger.issue("full", 0).unwrap();
-        assert_eq!(ledger.redeem(&host_code(&used.token), 1), Ok("full".into()));
+        assert_eq!(ledger.redeem(&host_code(&used.token), "phone", 1).map(|r| r.scope), Ok("full".into()));
         assert_eq!(ledger.cancel_all(2), 1);
-        assert_eq!(ledger.redeem(&host_code(&waiting.token), 3), Err(Refusal::Cancelled));
-        assert_eq!(ledger.redeem(&host_code(&used.token), 3), Err(Refusal::Used));
+        assert_eq!(ledger.redeem(&host_code(&waiting.token), "phone", 3), Err(Refusal::Cancelled));
+        assert_eq!(ledger.redeem(&host_code(&used.token), "other", 3), Err(Refusal::Used));
         assert_eq!((ledger.cancel_all(4), ledger.waiting_until(4)), (0, None));
     }
 
@@ -234,10 +257,25 @@ mod tests {
         assert!(ledger.issue("full", 0).is_err());
         // Expired ones no longer count against the cap.
         assert!(ledger.issue("full", 300).is_ok());
-        assert_eq!(ledger.redeem(&host_code(&offers[0].token), 301), Err(Refusal::Expired));
+        assert_eq!(ledger.redeem(&host_code(&offers[0].token), "phone", 301), Err(Refusal::Expired));
         // An hour after expiry an entry is gone altogether.
         ledger.issue("full", 3901).unwrap();
-        assert_eq!(ledger.redeem(&host_code(&offers[0].token), 3902), Err(Refusal::Unknown));
+        assert_eq!(ledger.redeem(&host_code(&offers[0].token), "phone", 3902), Err(Refusal::Unknown));
+    }
+
+    #[test]
+    fn the_phone_that_spent_a_code_may_repeat_it_and_nobody_else_ever() {
+        let mut ledger = Ledger::default();
+        let offer = ledger.issue("control", 0).unwrap();
+        let code = host_code(&offer.token);
+        assert_eq!(ledger.redeem(&code, "phone", 1), Ok(Redeemed { scope: "control".into(), again: false }));
+        // The reply was lost; the phone sends it again, even after the five minutes: same scope, nothing new.
+        assert_eq!(ledger.redeem(&code, "phone", 2), Ok(Redeemed { scope: "control".into(), again: true }));
+        assert_eq!(ledger.redeem(&code, "phone", TTL_SECONDS + 60), Ok(Redeemed { scope: "control".into(), again: true }));
+        assert_eq!(ledger.redeem(&code, "tablet", 3), Err(Refusal::Used));
+        // Once the phone is removed its old code is spent for it too.
+        ledger.forget_device("phone");
+        assert_eq!(ledger.redeem(&code, "phone", 4), Err(Refusal::Used));
     }
 
     #[test]

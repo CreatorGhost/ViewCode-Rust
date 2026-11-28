@@ -57,6 +57,11 @@ impl Problem {
         }
     }
 
+    /// The end-state sentence, for code outside setup that reaches the same end (`relay_signed_out`).
+    pub(crate) fn unreachable_message(self) -> &'static str {
+        self.unreachable()
+    }
+
     fn unreachable(self) -> &'static str {
         match self {
             Problem::NetworkRefused => "Your relay is set up, but this network still blocks its new address. Try again later from Settings.",
