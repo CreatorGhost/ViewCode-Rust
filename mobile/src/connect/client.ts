@@ -24,10 +24,12 @@ import * as auth from './auth.ts';
 import { deleteAccount as deleteAccountSteps } from './delete-account.ts';
 import { forgetPhoneState, signOutSteps } from './sign-out.ts';
 import { build, NOT_CONFIGURED } from './config.ts';
-import { open, pairKey, seal, uuid } from './crypto.ts';
+import { open, pairKey, publicKey, seal, uuid } from './crypto.ts';
+import * as computers from './computers.ts';
+import { deviceIdFor, isLink, KEY_CHANGED as RELAY_KEY_CHANGED, linkFromParams, linkState, LINK_TEXT, pairWithRelay, parseLink, redeemOnHost, refusal, Unreachable, upsertComputer, type QuickComputer } from './quick-connect.ts';
 import { BackgroundGate, LOST, NOT_CONNECTED, OFFLINE, outdated, Pending, RATE, Replay, request, STALE, START_TIMEOUT_MS, TIMEOUT_MS, UNKNOWN_METHOD, type Method } from './rpc.ts';
 import * as secrets from './secrets.ts';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { RelaySocket } from './socket.ts';
 import { markCurrent, markStartup } from './perf.ts';
 import { clearInbox, readInbox, saveInboxSoon } from './inbox-file.ts';
@@ -71,6 +73,10 @@ const CONNECT_WAIT_MS = 5_000;
 let token: string | null = null;
 let secret: Uint8Array | null = null;
 let presence = false;
+/** The Quick connect computer the app uses now (its relay, pinned key and token), or null for PandaCode Connect. */
+let quick: QuickComputer | null = null;
+/** A socket has opened since this connection was chosen (connecting vs reconnecting). */
+let everConnected = false;
 let signInAbort: AbortController | null = null;
 let timers: ReturnType<typeof setInterval>[] = [];
 /** Per module instance: Fast Refresh re-runs this file with fresh state while the store says ready. */
@@ -106,9 +112,10 @@ const patch = (update: Partial<ConnectState> | ((s: ConnectState) => Partial<Con
 
 const socket = new RelaySocket({
   token: () => token,
-  url: () => `${build!.relay.replace(/^https:/, 'wss:')}/v1/connect?host=0`,
+  url: () => `${(quick?.relay ?? build!.relay).replace(/^https:/, 'wss:')}/v1/connect?host=0`,
   onOpen: () => {
     markStartup('socket');
+    everConnected = true;
     patch({ connected: true, error: null });
     void refreshIfDue();
     timers = [setInterval(() => void subscribeAll(), RENEW_MS), setInterval(() => void refreshIfDue(), REFRESH_MS), setInterval(pollLists, LIST_ACTIVE_MS)];
@@ -119,9 +126,12 @@ const socket = new RelaySocket({
     presence = false;
     pending.failAll(LOST);
     patch({ connected: false });
+    showLink();
   },
   onText: frame,
-  onRefused: (used, revoked) => {
+  onRefused: (used, revoked, reason) => {
+    // A Quick connect pairing that ran out or was removed on the computer: say which, stop.
+    if (quick && revoked) return endQuick(used, refusal(quick, Date.now(), reason));
     if (revoked || auth.expired(used)) return signOutIf(used);
     // A WebSocket upgrade hides its HTTP status; ask the API whether the token still works.
     if (Date.now() - probedAt < PROBE_MS) return;
@@ -150,21 +160,30 @@ async function init(): Promise<void> {
   if (initialized) return;
   initialized = true;
   if (demoAtStart(buildDemo, buildDemo ? null : await readDemo())) return seedDemo();
-  const saved = secrets.getToken().then(value => {
+  // A Quick connect computer chosen last time is used again; otherwise PandaCode Connect.
+  const chosen = Promise.all([computers.listComputers(), computers.getActive()]).then(([list, active]) => {
+    const computer = list.find(c => c.id === active && (c.state === 'paired' || c.state === 'pairing') && !auth.expired(c.token));
+    if (current() && computer) adoptQuick(computer);
+    return list;
+  });
+  const saved = chosen.then(() => secrets.getToken()).then(value => {
     // A newer instance took over while this one read secrets: two sockets would replace each other.
-    if (!current()) return value;
+    if (!current() || quick) return value;
     token = value && !auth.expired(value) && build ? value : null;
     if (token) socket.start();
     return value;
   });
-  const read = Promise.all([saved, secrets.getAccount(), secrets.getDeviceId(), secrets.getSecret(), readInbox()]);
+  const read = Promise.all([saved, secrets.getAccount(), secrets.getDeviceId(), secrets.getSecret(), readInbox(), chosen]);
   booted = read.then(() => undefined, () => undefined);
   void loadIcons();
-  const [, account, deviceId, key, cached] = await read;
+  const [, stored, githubDevice, key, cached, list] = await read;
   if (!current()) return;
   secret = key;
+  const account = quick ? quickAccount(quick) : stored;
+  const deviceId = quick ? quick.deviceId : githubDevice;
   const restored = token && account ? decodeInbox(cached, account.id) : null;
-  patch(s => ({ ready: true, deviceId, signedIn: !!token, account: token ? account : null, ...(restored ? withCached(s, restored) : {}) }));
+  patch(s => ({ ready: true, deviceId, signedIn: !!token, account: token ? account : null, computers: list.map(paired), active: quick?.id ?? (token ? 'github' : null), ...(restored ? withCached(s, restored) : {}) }));
+  if (quick) socket.start();
   markStartup('ready');
   void secrets.forgetPins();
 }
@@ -198,11 +217,200 @@ async function signInFinish(code: auth.SignInCode): Promise<void> {
   const abort = signInAbort ?? new AbortController();
   const result = await auth.finishSignIn(code, abort.signal);
   if (signInAbort === abort) signInAbort = null;
+  leaveConnection();
   token = result.token;
-  presence = false;
-  patch({ signedIn: true, account: result.account, deviceId: result.deviceId, error: null });
-  socket.stop();
+  await computers.setActive('github').catch(() => undefined);
+  patch({ signedIn: true, account: result.account, deviceId: result.deviceId, error: null, active: 'github', link: 'connecting' });
   socket.start();
+}
+
+// ---- Quick connect: computers paired through their own relay ----
+
+/** What the store shows of a computer: never its token or host code. */
+const paired = ({ token: _token, hostCode: _code, ...rest }: QuickComputer) => rest;
+const quickAccount = (c: QuickComputer) => ({ id: `qc:${c.id}`, login: c.name, avatarUrl: '' });
+
+/** Points the module at a computer's relay, token and device id (the socket is started by the caller). */
+function adoptQuick(computer: QuickComputer) {
+  quick = computer;
+  token = computer.token;
+  auth.setRelayBase(computer.relay);
+}
+
+/** Stops the current connection and forgets everything held for it, keeping the phone's own state. */
+function leaveConnection() {
+  socket.stop();
+  pending.failAll(LOST);
+  token = null;
+  quick = null;
+  auth.setRelayBase(null);
+  presence = false;
+  everConnected = false;
+  keys.clear();
+  watched.clear();
+  glanced.clear();
+  cursors.clear();
+  catchUp.clear();
+  prefetch.replace([]);
+  const { deviceId, ready, computers: list } = state();
+  useConnect.setState({ ...initialState(), deviceId, ready, computers: list }, true);
+}
+
+/** The connection words the screens show, from the socket and presence. */
+function showLink() {
+  const s = state();
+  const host = quick ? s.devices.find(d => d.id === quick!.host) : undefined;
+  const words = linkState({ ended: null, open: socket.open, presence, everConnected, hostOnline: quick ? host?.online ?? false : undefined });
+  if (s.link !== words) patch({ link: words });
+}
+
+async function storeComputer(computer: QuickComputer) {
+  await computers.saveComputer(computer);
+  patch(s => ({ computers: [...s.computers.filter(c => c.id !== computer.id), paired(computer)] }));
+}
+
+/** The computer's relay ended this phone's pairing (30 days) or the computer removed it: no
+ * more retries; the computer stays listed with what happened, to pair again or remove. */
+function endQuick(used: string, ended: 'ended' | 'removed') {
+  if (!quick || token !== used) return;
+  const computer = { ...quick, state: ended, token: '' } as QuickComputer;
+  leaveConnection();
+  patch({ signedIn: false, account: null, link: ended, error: LINK_TEXT[ended] });
+  void storeComputer(computer).catch(() => undefined);
+}
+
+const PAIR_TIMEOUT_MS = 60_000;
+const HOST_WAIT_MS = 20_000;
+
+/** Resolves once presence lists the computer online, or after `ms`. */
+function whenHostOnline(host: string, ms: number): Promise<void> {
+  return new Promise(resolve => {
+    const started = Date.now();
+    const check = () => {
+      if (state().devices.some(d => d.id === host && d.online) || Date.now() - started >= ms) return resolve();
+      setTimeout(check, 250);
+    };
+    check();
+  });
+}
+
+/** Sends the host code to the computer (end-to-end encrypted to the pinned key) until it answers. */
+async function finishPairing(): Promise<string> {
+  const computer = quick;
+  if (!computer?.hostCode) return computer?.scope ?? 'full';
+  const code = computer.hostCode;
+  const scope = await redeemOnHost(code, () => call<{ scope?: unknown }>(computer.host, 'pair.redeem', { code }), ms => new Promise(resolve => setTimeout(resolve, ms)), Date.now, Date.now() + PAIR_TIMEOUT_MS);
+  const done: QuickComputer = { ...computer, state: 'paired', scope, hostCode: undefined };
+  delete done.hostCode;
+  if (quick?.id === computer.id) quick = done;
+  await storeComputer(done);
+  return scope;
+}
+
+export type PairStep = 'relay' | 'computer' | 'done';
+
+/**
+ * Pairs this phone with the computer whose link (text, or the route's params) was scanned:
+ * registers with that computer's relay, makes it the connection the app uses, then has the
+ * computer confirm the code. The same computer paired again keeps its record. The link and
+ * its token are never logged or stored; only the derived host code is kept until confirmed.
+ */
+async function pairQuick(input: string | Record<string, string | string[] | undefined>, onStep: (step: PairStep) => void = () => {}): Promise<string> {
+  const link = typeof input === 'string' ? parseLink(input) : linkFromParams(input);
+  if (!isLink(link)) throw new Error(link.error);
+  await booted;
+  if (state().demo) await leaveDemo();
+  const key = secret ?? (secret = await secrets.getSecret());
+  const list = await computers.listComputers();
+  let deviceId = deviceIdFor(list, link, uuid);
+  const register = (id: string) => withRetries(() => pairWithRelay(link, { id, name: auth.deviceName(), platform: Platform.OS === 'ios' ? 'ios' : 'android', publicKey: publicKey(key) }, relayFetch));
+  onStep('relay');
+  let relayToken: string;
+  try {
+    relayToken = await register(deviceId);
+  } catch (error) {
+    // That id is registered there with another key (a reinstall restored old data): a new one, once.
+    if ((error as Error).message !== RELAY_KEY_CHANGED) throw error;
+    deviceId = uuid();
+    relayToken = await register(deviceId);
+  }
+  const computer = upsertComputer(list, link, relayToken, deviceId, Date.now(), uuid);
+  await storeComputer(computer);
+  await computers.setActive(computer.id);
+  onStep('computer');
+  switchTo(computer);
+  await whenHostOnline(link.host, HOST_WAIT_MS);
+  const scope = await finishPairing();
+  onStep('done');
+  return scope;
+}
+
+/** A relay that could not be reached is asked again (redeeming the same code twice is safe). */
+async function withRetries<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (!(error instanceof Unreachable) || attempt >= 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
+}
+
+const relayFetch = async (url: string, init: { method: string; headers: Record<string, string>; body: string }) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Makes `computer` (or PandaCode Connect) the connection the app uses. */
+function switchTo(computer: QuickComputer | 'github') {
+  leaveConnection();
+  if (computer === 'github') {
+    void Promise.all([secrets.getToken(), secrets.getAccount(), secrets.getDeviceId()]).then(([saved, account, deviceId]) => {
+      token = saved && !auth.expired(saved) && build ? saved : null;
+      patch({ deviceId, signedIn: !!token, account: token ? account : null, active: token ? 'github' : null, link: 'connecting', error: null });
+      if (token) socket.start();
+    });
+    return;
+  }
+  adoptQuick(computer);
+  patch({ deviceId: computer.deviceId, signedIn: true, account: quickAccount(computer), active: computer.id, link: 'connecting', error: null });
+  socket.start();
+}
+
+/** Uses a paired computer (or 'github'). */
+async function chooseComputer(id: string): Promise<void> {
+  if (id === 'github') {
+    await computers.setActive('github');
+    return switchTo('github');
+  }
+  const computer = (await computers.listComputers()).find(c => c.id === id);
+  if (!computer || computer.state === 'ended' || computer.state === 'removed' || auth.expired(computer.token)) throw new Error('Pair with this computer again: make a new code on it and scan it.');
+  await computers.setActive(id);
+  switchTo(computer);
+}
+
+/** Forgets a paired computer on this phone, and tells its relay this phone is gone (best effort). */
+async function forgetComputer(id: string): Promise<void> {
+  const computer = (await computers.listComputers()).find(c => c.id === id);
+  if (computer?.token && !auth.expired(computer.token)) {
+    await auth.relay('DELETE', `/v1/devices/${encodeURIComponent(computer.deviceId)}`, computer.token, undefined, computer.relay).catch(() => undefined);
+  }
+  await computers.removeComputer(id);
+  patch(s => ({ computers: s.computers.filter(c => c.id !== id) }));
+  if (quick?.id === id || state().active === id) {
+    const saved = await secrets.getToken();
+    if (saved && build && !auth.expired(saved)) await chooseComputer('github');
+    else {
+      leaveConnection();
+      patch({ signedIn: false, account: null, active: null, link: 'connecting' });
+    }
+  }
 }
 
 function signInCancel() {
@@ -261,6 +469,8 @@ const demoHost: DemoHost = { get: () => state(), set: patch, later: (run, ms) =>
 
 async function signOut(): Promise<void> {
   if (state().demo) return leaveDemo();
+  // Signed in to a computer of one's own: forget that computer instead (nothing else to sign out of).
+  if (quick) return forgetComputer(quick.id);
   await signOutSteps({
     stop: () => {
       socket.stop();
@@ -285,12 +495,14 @@ async function signOut(): Promise<void> {
 /** A refusal signs out only if it refused the token that is still current. */
 function signOutIf(used: string) {
   if (token !== used) return;
+  if (quick) return endQuick(used, refusal(quick, Date.now()));
   void signOut().then(() => patch({ error: auth.SIGNED_OUT }));
 }
 
 async function refreshIfDue() {
   const old = token;
-  if (!old || !auth.needsRefresh(old)) return;
+  // A Quick connect pairing ends on a fixed day: refreshing would only return the same end.
+  if (!old || quick || !auth.needsRefresh(old)) return;
   try {
     const fresh = await auth.refreshToken(old);
     if (!fresh || token !== old) return;
@@ -306,9 +518,11 @@ async function refreshIfDue() {
 const validDevice = (d: any): d is Device =>
   d && typeof d.id === 'string' && /^[\x21-\x7e]{1,200}$/.test(d.id) && typeof d.name === 'string' && typeof d.publicKey === 'string';
 
-/** Every device signed in to the same GitHub account is the user's: presence is the whole list. */
+/** Every device signed in to the same GitHub account is the user's: presence is the whole list.
+ * On a computer's own relay only that computer (with the key its link pinned) and this phone
+ * count: other phones paired with it are not this phone's business. */
 function applyDevices(list: unknown[]) {
-  const devices = list.filter(validDevice).slice(0, 64);
+  const devices = list.filter(validDevice).slice(0, 64).filter(d => !quick || d.id === state().deviceId || (d.id === quick.host && d.publicKey === quick.hostKey));
   for (const id of keys.keys()) if (!devices.some(d => d.id === id && d.publicKey === keys.get(id)!.publicKey)) keys.delete(id);
   for (const map of [watched, glanced]) for (const id of map.keys()) if (!devices.some(d => d.id === id)) map.delete(id);
   patch({ devices });
@@ -374,7 +588,7 @@ function callable(deviceId: string): Device {
   const s = state();
   if (deviceId === s.deviceId) throw new Error('That is this phone.');
   const device = s.devices.find(d => d.id === deviceId);
-  if (!device) throw new Error('That computer is no longer on your account.');
+  if (!device) throw new Error(quick ? `${quick.name} is not connected to its relay right now.` : 'That computer is no longer on your account.');
   if (!device.online) throw new Error(OFFLINE);
   return device;
 }
@@ -442,6 +656,10 @@ function frame(text: string) {
       presence = true;
       markStartup('presence');
       applyDevices(value.devices);
+      showLink();
+      // Paired with the relay but not yet confirmed by the computer (the app was closed, or the
+      // computer was offline): finish now that it may answer.
+      if (quick?.state === 'pairing' && state().devices.some(d => d.id === quick!.host && d.online)) void finishPairing().catch(error => patch({ error: (error as Error).message }));
       // Lists first: every online host is asked at once (cached lists count as stale).
       void refreshLists(LIST_FRESH_MS);
       void subscribeAll();
@@ -1204,6 +1422,7 @@ const attachment = (deviceId: string, sessionId: string, source: Source, variant
 
 export const connect = {
   init, signInStart, signInFinish, signInCancel, signOut,
+  pairQuick, chooseComputer, forgetComputer,
   enterDemo, leaveDemo, deleteAccount,
   refreshDevices, revokeDevice,
   watch, unwatch, loadMessages, loadOlder, peek,

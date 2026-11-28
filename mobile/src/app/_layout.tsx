@@ -90,6 +90,8 @@ export default function RootLayout() {
                 <Stack.Screen name="agents" options={{ ...pushed, title: 'Agents' }} />
                 <Stack.Screen name="agent" options={{ ...pushed, title: 'Agent' }} />
               </Stack.Protected>
+              {/* A pairing link opens this signed in or not (Quick connect, src/connect/quick-connect.ts). */}
+              <Stack.Screen name="quick-connect" options={{ animation: 'fade' }} />
               <Stack.Protected guard={!signedIn} redirectTo={HOME}>
                 <Stack.Screen name="sign-in" options={{ animation: 'fade' }} />
               </Stack.Protected>

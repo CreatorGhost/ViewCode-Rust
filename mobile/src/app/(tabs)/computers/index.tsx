@@ -6,6 +6,7 @@ import { RefreshControl, StyleSheet, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { connect } from '../../../connect/client.ts';
+import { LINK_TEXT } from '../../../connect/quick-connect.ts';
 import { computerSummary, platformName } from '../../../store/inbox.ts';
 import { useDevices, useStatus, type DeviceRow } from '../../../store/index.ts';
 import { useColors } from '../../../ui/theme.ts';
@@ -65,7 +66,7 @@ const DeviceCard = memo(function DeviceCard({ device, summary, entering }: { dev
 export default function Computers() {
   const colors = useColors();
   const all = useDevices();
-  const { connected } = useStatus();
+  const { connected, link } = useStatus();
   const { inbox } = useInbox();
   const { layout } = useMotion();
   const insets = useSafeAreaInsets();
@@ -89,7 +90,7 @@ export default function Computers() {
       renderItem={({ item, index }) => <DeviceCard device={item} summary={computerSummary(inbox, item.id)} entering={stagger(index) ?? crossFadeIn} />}
       itemLayoutAnimation={layout}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
-      ListHeaderComponent={<Banner visible={!connected} title="Connecting…" icon={{ ios: 'wifi.exclamationmark', android: 'wifi_off' }} style={styles.banner} />}
+      ListHeaderComponent={<Banner visible={!connected || link === 'offline'} title={LINK_TEXT[connected ? link : link === 'connected' ? 'reconnecting' : link]} icon={{ ios: 'wifi.exclamationmark', android: 'wifi_off' }} style={styles.banner} />}
       // Presence lists this phone too: no rows at all means it hasn't arrived.
       ListEmptyComponent={!all.length ? <InboxSkeleton rows={2} /> : (
         <EmptyState icon={{ ios: 'desktopcomputer', android: 'computer' }} title="No computers yet" body="No other devices on this account yet. Sign in to PandaCode Connect on your computer." style={styles.empty} />

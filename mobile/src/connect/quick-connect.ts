@@ -121,10 +121,9 @@ export const transient = (error: unknown) => {
   return message === OFFLINE || message === NOT_CONNECTED || message === LOST || message === TIMED_OUT;
 };
 
-/** Sends the host code; retries while the computer is offline or the reply is lost, until `deadline`.
- * Resolves with the scope the computer granted. */
-export async function redeemOnHost(link: Pick<QuickLink, 'token'>, call: (code: string) => Promise<{ scope?: unknown }>, wait: (ms: number) => Promise<void>, now: () => number, deadline: number): Promise<string> {
-  const code = hostCode(link.token);
+/** Sends the host code (`hostCode(link.token)`); retries while the computer is offline or the reply
+ * is lost, until `deadline`. Resolves with the scope the computer granted. */
+export async function redeemOnHost(code: string, call: (code: string) => Promise<{ scope?: unknown }>, wait: (ms: number) => Promise<void>, now: () => number, deadline: number): Promise<string> {
   for (let attempt = 0; ; attempt++) {
     try {
       const reply = await call(code);

@@ -61,12 +61,12 @@ test('the host code is retried while the computer is offline or the reply is los
   const wait = async (ms: number) => { now += ms; };
   const answers: unknown[] = [new Error(OFFLINE), new Error(LOST), { scope: 'full' }];
   const codes: string[] = [];
-  const scope = await redeemOnHost(link, async code => { codes.push(code); const a = answers.shift(); if (a instanceof Error) throw a; return a as { scope: string }; }, wait, () => now, 60_000);
+  const scope = await redeemOnHost(hostCode(link.token), async code => { codes.push(code); const a = answers.shift(); if (a instanceof Error) throw a; return a as { scope: string }; }, wait, () => now, 60_000);
   assert.equal(scope, 'full');
   assert.deepEqual(codes, [vector.hostCode, vector.hostCode, vector.hostCode]);
-  await assert.rejects(redeemOnHost(link, async () => { throw new Error('That pairing code is not valid or has expired.'); }, wait, () => now, 60_000), /not valid/);
+  await assert.rejects(redeemOnHost(hostCode(link.token), async () => { throw new Error('That pairing code is not valid or has expired.'); }, wait, () => now, 60_000), /not valid/);
   now = 0;
-  await assert.rejects(redeemOnHost(link, async () => { throw new Error(OFFLINE); }, wait, () => now, 10_000), new RegExp(OFFLINE));
+  await assert.rejects(redeemOnHost(hostCode(link.token), async () => { throw new Error(OFFLINE); }, wait, () => now, 10_000), new RegExp(OFFLINE));
   assert.ok(now >= 10_000 && now < 20_000, 'gave up at the deadline');
 });
 

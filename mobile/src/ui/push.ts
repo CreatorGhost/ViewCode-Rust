@@ -13,6 +13,7 @@ import { useEffect } from 'react';
 import { build } from '../connect/config.ts';
 import { classifyRegister, REGISTER_PATH, registerBody, type PushPlatform } from '../connect/push.ts';
 import * as secrets from '../connect/secrets.ts';
+import { useConnect } from '../store/index.ts';
 import { needsRegistration, type PushStatus, type Registration } from './push-state.ts';
 
 // Foreground: show the banner (approvals want to be seen) but stay silent; the Live Activity and
@@ -70,6 +71,9 @@ export async function registerToken(): Promise<Registration> {
 
 async function sendToken(): Promise<Registration> {
   if (!build) return 'skipped';
+  // A computer's own relay has no APNs or FCM keys: it would store the token and send nothing.
+  const active = useConnect.getState().active;
+  if (active && active !== 'github') return 'unsupported';
   if (unsupportedThisLaunch) return 'unsupported';
   const token = await secrets.getToken();
   if (!token) return 'skipped';

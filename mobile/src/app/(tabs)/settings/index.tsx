@@ -1,13 +1,14 @@
 import Constants from 'expo-constants';
 import { Image } from 'expo-image';
-import { useFocusEffect } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Alert, AppState, Linking, StyleSheet } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { connect } from '../../../connect/client.ts';
-import { useStatus } from '../../../store/index.ts';
+import { LINK_TEXT } from '../../../connect/quick-connect.ts';
+import { useComputers, useStatus, type PairedComputer } from '../../../store/index.ts';
 import { clearLocal } from '../../../store/local.ts';
 import { APPEARANCES, setAppearance, useAppearance, type AppearanceChoice } from '../../../ui/appearance.ts';
 import { useColors } from '../../../ui/theme.ts';
@@ -47,7 +48,7 @@ export default function Settings() {
   const enter = useStagger(seen);
   const edge = useScrollEdge();
   const sections: ReactNode[] = [
-    <AccountSection key="account" />, <NotificationsSection key="notifications" />, <AppearanceSection key="appearance" />,
+    <AccountSection key="account" />, <ComputersSection key="computers" />, <NotificationsSection key="notifications" />, <AppearanceSection key="appearance" />,
     <AboutSection key="about" />, <LeaveSection key="leave" />,
   ];
   return (
@@ -70,6 +71,15 @@ function AccountSection() {
     );
   }
   const avatar = status.account?.avatarUrl;
+  // A computer paired through Quick connect: its name, and the connection in plain words.
+  if (status.active && status.active !== 'github') {
+    return (
+      <Group footer={<Note>Paired through its own relay with Quick connect. No account; the pairing lasts 30 days from when you scanned the code.</Note>}>
+        <Row leading={<Glyph icon={{ ios: 'desktopcomputer', android: 'computer' }} />} title={status.account?.login ?? '—'}
+          subtitle={status.error ?? LINK_TEXT[status.link]} tone={status.error || status.link === 'offline' ? 'danger' : undefined} />
+      </Group>
+    );
+  }
   return (
     <Group>
       <Row leading={avatar ? <Image source={avatar} style={[styles.avatar, { backgroundColor: colors.fill }]} /> : <Glyph icon={{ ios: 'person.crop.circle', android: 'account_circle' }} />}
@@ -111,6 +121,29 @@ function NotificationsSection() {
           trailing={<Button label="Retry" size="small" onPress={enable} />} />
       )}
       {kind === 'unsupported' && <Row leading={<Glyph icon={{ ios: 'bell.slash', android: 'notifications_off' }} />} title="Notifications" subtitle="Your relay doesn't send them yet" />}
+    </Group>
+  );
+}
+
+/** Computers paired through Quick connect: switch between them, pair another, or remove one. */
+function ComputersSection() {
+  const { computers, active } = useComputers();
+  const status = useStatus();
+  if (status.demo) return null;
+  const choose = (c: PairedComputer) => Alert.alert(c.name, c.state === 'ended' || c.state === 'removed' ? LINK_TEXT[c.state] : undefined, [
+    ...(c.id !== active && (c.state === 'paired' || c.state === 'pairing') ? [{ text: 'Use this computer', onPress: () => { connect.chooseComputer(c.id).catch((e: Error) => Alert.alert('Could not switch', e.message)); } }] : []),
+    { text: 'Remove from this phone', style: 'destructive' as const, onPress: () => void connect.forgetComputer(c.id) },
+    { text: 'Cancel', style: 'cancel' as const },
+  ]);
+  return (
+    <Group title="Computers" footer={<Note>Quick connect pairs this phone with a computer through a relay in that computer owner&apos;s own Cloudflare account. No sign-in needed.</Note>}>
+      {computers.map(c => (
+        <Row key={c.id} leading={<Glyph icon={{ ios: 'desktopcomputer', android: 'computer' }} />} title={c.name}
+          subtitle={c.id === active ? `In use · ${LINK_TEXT[status.link]}` : c.state === 'paired' ? `Paired until ${new Date(c.expiresAt).toLocaleDateString()}` : c.state === 'pairing' ? 'Waiting for the computer to confirm' : LINK_TEXT[c.state]}
+          tone={c.state === 'ended' || c.state === 'removed' ? 'danger' : undefined} onPress={() => choose(c)} />
+      ))}
+      {active !== 'github' && computers.length > 0 && <Row leading={<Glyph icon={{ ios: 'person.crop.circle', android: 'account_circle' }} />} title="Use PandaCode Connect (GitHub)" onPress={() => { connect.chooseComputer('github').catch((e: Error) => Alert.alert('Could not switch', e.message)); }} />}
+      <Row leading={<Glyph icon={{ ios: 'qrcode.viewfinder', android: 'qr_code_scanner' }} />} title="Pair with a computer" chevron onPress={() => router.push('/quick-connect')} />
     </Group>
   );
 }
@@ -165,6 +198,17 @@ function LeaveSection() {
     return (
       <Group>
         <Row leading={<Glyph icon={{ ios: 'arrow.uturn.backward', android: 'undo' }} />} title="Leave demo" onPress={() => void connect.leaveDemo()} />
+      </Group>
+    );
+  }
+  if (status.active && status.active !== 'github') {
+    const forget = () => Alert.alert('Remove this computer?', 'This phone stops seeing it and tells its relay. To use it again, scan a new code on the computer.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove', style: 'destructive', onPress: () => void connect.signOut() },
+    ]);
+    return (
+      <Group>
+        <Row leading={<Glyph icon={{ ios: 'xmark.circle', android: 'link_off' }} tone={colors.danger} />} title="Remove this computer" tone="danger" onPress={forget} />
       </Group>
     );
   }

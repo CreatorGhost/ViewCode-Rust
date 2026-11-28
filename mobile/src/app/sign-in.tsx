@@ -1,6 +1,7 @@
 // GitHub device flow: show the code, copy it, open the verification page, wait for approval.
 import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
+import { router } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -9,7 +10,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import type { SignInCode } from '../connect/auth.ts';
 import { connect } from '../connect/client.ts';
 import { configProblem } from '../connect/config.ts';
-import { useStatus } from '../store/index.ts';
+import { LINK_TEXT } from '../connect/quick-connect.ts';
+import { useComputers, useStatus, type PairedComputer } from '../store/index.ts';
 import { Banner, Button, Card, CardSection, crossFadeIn, CrossFadeText, geometry, haptic, PressScale, STAGGER_CAP, type as text, useMotion } from '../ui/ds/index.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { mono, useColors } from '../ui/theme.ts';
@@ -60,6 +62,7 @@ export default function SignIn() {
     setCode(null);
   };
   const demo = () => connect.enterDemo().catch((e: Error) => setError(e.message));
+  const pairWithComputer = () => router.push('/quick-connect');
   const problem = error || status.error || '';
 
   return (
@@ -73,7 +76,10 @@ export default function SignIn() {
           <Animated.Text entering={enter(2)} style={[text.body, styles.center, { color: colors.muted }]}>See and steer the tasks running on your computers.</Animated.Text>
         </Animated.View>
         {!status.configured ? (
-          <Animated.View key="unconfigured" entering={enter(3)}>
+          <Animated.View key="unconfigured" entering={enter(3)} style={styles.actions}>
+            <Banner visible={!!problem} tone="danger" title={problem} />
+            <PairedComputers />
+            <Button label="Pair with a computer" variant="primary" onPress={pairWithComputer} />
             <NotConfigured onDemo={demo} />
           </Animated.View>
         ) : code ? (
@@ -84,7 +90,9 @@ export default function SignIn() {
         ) : (
           <Animated.View key="start" entering={enter(3)} style={styles.actions}>
             <Banner visible={!!problem} tone="danger" title={problem} />
-            <Button label="Sign in with GitHub" variant="primary" loading={starting} onPress={start} />
+            <PairedComputers />
+            <Button label="Pair with a computer" variant="primary" disabled={starting} onPress={pairWithComputer} />
+            <Button label="Sign in with GitHub" variant="raised" loading={starting} onPress={start} />
             <Button label="Explore the demo" variant="plain" disabled={starting} onPress={demo} />
             <Text style={[text.footnote, styles.center, { color: colors.muted }]}>No computer yet? The demo shows sample computers and tasks, with nothing sent anywhere.</Text>
           </Animated.View>
@@ -94,11 +102,39 @@ export default function SignIn() {
   );
 }
 
+/** Computers paired before, with what became of each: use one again, or pair again with a new code. */
+function PairedComputers() {
+  const colors = useColors();
+  const { computers } = useComputers();
+  const [problem, setProblem] = useState('');
+  if (!computers.length) return null;
+  const use = (c: PairedComputer) => {
+    setProblem('');
+    connect.chooseComputer(c.id).catch((e: Error) => setProblem(e.message));
+  };
+  return (
+    <Card style={styles.notice}>
+      <Text style={[text.footnoteMedium, { color: colors.muted }]}>Your computers</Text>
+      {computers.map(c => (
+        <View key={c.id} style={styles.computer}>
+          <Text style={[text.bodyMedium, { color: colors.text }]}>{c.name}</Text>
+          <Text style={[text.footnote, { color: c.state === 'paired' || c.state === 'pairing' ? colors.muted : colors.danger }]}>
+            {c.state === 'ended' || c.state === 'removed' ? LINK_TEXT[c.state] : c.state === 'pairing' ? 'Waiting for the computer to confirm' : 'Paired'}
+          </Text>
+          {(c.state === 'paired' || c.state === 'pairing') && <Button label="Use" size="small" variant="plain" onPress={() => use(c)} />}
+          {(c.state === 'ended' || c.state === 'removed') && <Button label="Remove from this phone" size="small" variant="plain" onPress={() => void connect.forgetComputer(c.id)} />}
+        </View>
+      ))}
+      {!!problem && <Text style={[text.footnote, { color: colors.danger }]}>{problem}</Text>}
+    </Card>
+  );
+}
+
 function NotConfigured({ onDemo }: { onDemo: () => void }) {
   const colors = useColors();
   return (
     <Card style={styles.notice}>
-      <Text style={[text.bodyMedium, { color: colors.text }]}>PandaCode Connect is not configured in this build.</Text>
+      <Text style={[text.bodyMedium, { color: colors.text }]}>PandaCode Connect (GitHub sign-in) is not configured in this build. Quick connect pairing above works without it.</Text>
       <Text style={[text.footnote, { color: colors.muted }]}>{configProblem} Put PANDACODE_RELAY_URL and PANDACODE_GITHUB_CLIENT_ID in mobile/.env (or the shell), then restart Metro with npx expo start --clear.</Text>
       <Button label="Explore the demo" variant="plain" onPress={onDemo} />
     </Card>
@@ -174,6 +210,7 @@ const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   actions: { gap: 10 },
   notice: { padding: 16, gap: 10 },
+  computer: { gap: 2 },
   code: { alignItems: 'center', gap: 8, paddingVertical: 18, paddingHorizontal: 12 },
   digits: { flexDirection: 'row' },
   check: { width: CHECK_SIZE, height: CHECK_SIZE, alignItems: 'center', justifyContent: 'center' },
