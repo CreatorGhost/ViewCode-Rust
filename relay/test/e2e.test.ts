@@ -226,7 +226,7 @@ class Phone {
     this.expiresAt = tokenExpiry(this.token) ?? 0;
     this.ended = null;
     this.socket.start();
-    this.scope = await redeemOnHost(link, code => this.call("pair.redeem", { code }) as Promise<{ scope?: unknown }>, ms => new Promise(resolve => clock.setTimeout(resolve, ms)), clock.now, clock.now() + 60_000);
+    this.scope = await redeemOnHost(hostCode(link.token), code => this.call("pair.redeem", { code }) as Promise<{ scope?: unknown }>, ms => new Promise(resolve => clock.setTimeout(resolve, ms)), clock.now, clock.now() + 60_000);
     return this.scope;
   }
 
@@ -410,7 +410,7 @@ test("codes: a used code is refused for anyone else, the same phone may repeat b
   await assert.rejects(drive(intruder.pair(await desktop.offer(1).then(async l => { await clock.advance(2000); return l; }))), new RegExp(CODE_ENDED.slice(0, 20)));
   // The second phone finishes pairing with the code it already registered with, and the host code twice.
   assert.equal(await drive(second.pair(link)), "full");
-  assert.equal(await drive(redeemOnHost(parsed, code => second.call("pair.redeem", { code }), async () => {}, clock.now, clock.now())), "full", "repeating pair.redeem is answered the same");
+  assert.equal(await drive(redeemOnHost(hostCode(parsed.token), code => second.call("pair.redeem", { code }), async () => {}, clock.now, clock.now())), "full", "repeating pair.redeem is answered the same");
 });
 
 test("a second phone: both get events; removing one leaves the other", async () => {

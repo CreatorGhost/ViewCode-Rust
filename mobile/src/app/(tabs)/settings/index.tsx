@@ -160,7 +160,7 @@ function AppearanceSection() {
 function AboutSection() {
   const colors = useColors();
   return (
-    <Group title="About" stagger footer={<Note>PandaCode is open source. This app has no telemetry; it talks only to the PandaCode Connect relay and GitHub sign-in.</Note>}>
+    <Group title="About" stagger footer={<Note>PandaCode is open source. This app has no telemetry; it talks only to the PandaCode Connect relay, GitHub sign-in, and the relay of a computer you paired with Quick connect.</Note>}>
       <Row leading={<Glyph icon={{ ios: 'info.circle', android: 'info' }} />} title="Version" trailing={Constants.expoConfig?.version ?? '—'} />
       {LINKS.map(link => (
         <Row key={link.title} leading={<Glyph icon={link.icon} />} title={link.title} accessibilityRole="link" onPress={() => void WebBrowser.openBrowserAsync(link.url)}

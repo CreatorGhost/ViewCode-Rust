@@ -525,8 +525,13 @@ function applyDevices(list: unknown[]) {
   const devices = list.filter(validDevice).slice(0, 64).filter(d => !quick || d.id === state().deviceId || (d.id === quick.host && d.publicKey === quick.hostKey));
   for (const id of keys.keys()) if (!devices.some(d => d.id === id && d.publicKey === keys.get(id)!.publicKey)) keys.delete(id);
   for (const map of [watched, glanced]) for (const id of map.keys()) if (!devices.some(d => d.id === id)) map.delete(id);
-  patch({ devices });
+  // The computer is listed under another key (reinstalled, or not the one that showed the code):
+  // never talked to; the phone says to pair again instead of waiting for it.
+  const changed = !!quick && list.some(d => validDevice(d) && d.id === quick!.host && d.publicKey !== quick!.hostKey);
+  patch(changed ? { devices, error: KEY_MISMATCH } : { devices });
 }
+
+const KEY_MISMATCH = "This computer's identity changed since you paired. Make a new code on it and scan it again.";
 
 /** The device list over HTTP; only needed before the socket's first presence frame. */
 async function refreshDevices(): Promise<void> {
