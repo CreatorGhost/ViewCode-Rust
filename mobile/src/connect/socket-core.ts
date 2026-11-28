@@ -134,7 +134,7 @@ export class RelaySocketCore {
   }
 
   /** Every PING_MS a ping; when nothing at all arrived within PONG_MS of it, the socket is dead. */
-  private schedulePing(ws: WebSocketLike) {
+  private schedulePing(ws: WebSocketLike, wait = PING_MS) {
     const { clock } = this.deps;
     this.ping = clock.setTimeout(() => {
       if (this.ws !== ws) return;
@@ -143,9 +143,10 @@ export class RelaySocketCore {
       this.ping = clock.setTimeout(() => {
         if (this.ws !== ws) return;
         if (this.heard < sent) return this.reconnectNow();
-        this.schedulePing(ws);
+        // The next ping goes PING_MS after this one, not after its deadline.
+        this.schedulePing(ws, PING_MS - PONG_MS);
       }, PONG_MS);
-    }, PING_MS);
+    }, wait);
   }
 
   private connect() {

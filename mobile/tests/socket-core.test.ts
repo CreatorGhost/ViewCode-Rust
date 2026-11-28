@@ -68,7 +68,7 @@ test('reconnects back off 1 s, 2 s, 4 s… with jitter, capped at a minute, and 
   assert.equal(sockets.length, 2);
   const waits: number[] = [];
   for (let i = 0; i < 9; i++) {
-    const before = clock.now(), count = sockets.length;
+    const before: number = clock.now(), count: number = sockets.length;
     last().drop();
     while (sockets.length === count) await clock.advance(50);
     waits.push(clock.now() - before);
@@ -147,6 +147,7 @@ test('timers are bounded: one ping timer, one retry, nothing left after stop', a
   core.start();
   last().accept();
   for (let i = 0; i < 20; i++) { await clock.advance(PING_MS); last().receive('pong'); }
+  assert.equal(last().sent.length, 20, 'one ping every PING_MS (not every PING_MS + PONG_MS)');
   assert.ok(clock.pending() <= 2, `${clock.pending()} timers`);
   core.stop();
   await clock.advance(PING_MS * 4);
