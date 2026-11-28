@@ -26,7 +26,7 @@ import { forgetPhoneState, signOutSteps } from './sign-out.ts';
 import { build, NOT_CONFIGURED } from './config.ts';
 import { open, pairKey, publicKey, seal, uuid } from './crypto.ts';
 import * as computers from './computers.ts';
-import { deviceIdFor, isLink, KEY_CHANGED as RELAY_KEY_CHANGED, linkFromParams, linkState, LINK_TEXT, pairWithRelay, parseLink, redeemOnHost, refusal, Unreachable, upsertComputer, type QuickComputer } from './quick-connect.ts';
+import { deviceIdFor, isLink, KEY_CHANGED as RELAY_KEY_CHANGED, linkFromParams, linkState, LINK_TEXT, pairWithRelay, parseLink, redeemOnHost, refusal, transient, Unreachable, upsertComputer, type QuickComputer } from './quick-connect.ts';
 import { BackgroundGate, LOST, NOT_CONNECTED, OFFLINE, outdated, Pending, RATE, Replay, request, STALE, START_TIMEOUT_MS, TIMEOUT_MS, UNKNOWN_METHOD, type Method } from './rpc.ts';
 import * as secrets from './secrets.ts';
 import { AppState, Platform } from 'react-native';
@@ -299,7 +299,19 @@ async function finishPairing(): Promise<string> {
   const computer = quick;
   if (!computer?.hostCode) return computer?.scope ?? 'full';
   const code = computer.hostCode;
-  const scope = await redeemOnHost(code, () => call<{ scope?: unknown }>(computer.host, 'pair.redeem', { code }), ms => new Promise(resolve => setTimeout(resolve, ms)), Date.now, Date.now() + PAIR_TIMEOUT_MS);
+  let scope: string;
+  try {
+    scope = await redeemOnHost(code, () => call<{ scope?: unknown }>(computer.host, 'pair.redeem', { code }), ms => new Promise(resolve => setTimeout(resolve, ms)), Date.now, Date.now() + PAIR_TIMEOUT_MS);
+  } catch (error) {
+    // Refused for good (the code ended on the computer): stop asking. The phone stays registered
+    // and waits for approval on the computer, or pairs again with a new code.
+    if (!transient(error)) {
+      const { hostCode: _spent, ...rest } = computer;
+      if (quick?.id === computer.id) quick = rest;
+      await storeComputer(rest).catch(() => undefined);
+    }
+    throw error;
+  }
   const done: QuickComputer = { ...computer, state: 'paired', scope, hostCode: undefined };
   delete done.hostCode;
   if (quick?.id === computer.id) quick = done;
