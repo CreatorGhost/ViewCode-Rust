@@ -41,6 +41,8 @@ import './redesign/board.css';
 import './redesign/bots.css';
 import './viewcode-shell.css';
 import './voice-dictation.css';
+import './review.css';
+import { createReviewCards } from './review-card';
 import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { setDocumentView } from './document-viewer';
 import { onQueueReorder, queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
@@ -92,6 +94,7 @@ import { JevActivity } from './jev-activity';
 import { initializeSidebarResizing } from './sidebar-resize';
 import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 import { approvalBarHtml } from './approval-bar';
+import { bypassDialogBody, confirmBypassIn, createComputerUse } from './computer-use';
 import { decorateTranscript, initOrchestration, lineageSource, syncOrchestration } from './machine-orchestration';
 import { createThreadFind } from './thread-find';
 import { installPointerDrag } from './pointer-drag';
@@ -121,6 +124,7 @@ import { createCouncil } from './council-panel';
 import { councilNotice } from './council';
 import { MAX_IMAGES, mountPromptAttachments, type PromptImage } from './attachments';
 import { attachmentChips, parseAttachments } from './message-attachments';
+import { configureChatImages, installChatImageClicks, loadChatImage, type ChatImage } from './chat-images';
 import { compactSublines, infoMark, installTooltips } from './tooltip';
 import { isMac, isWindows, shortcut } from './platform';
 import { createGoalBanner, showGoalDialog, showCommandCenter, type GoalState, type GoalAction, type CommandPanel } from './command-center';
@@ -132,6 +136,7 @@ import { isChatProject, NO_PROJECT } from './chats';
 import { FRESH, activeSideChat, isSideChat, parseBtw, sideChatsOf, sidePreferences } from './btw';
 import { BtwPanel } from './btw-panel';
 import './btw.css';
+import './chat-images.css';
 import { mountAgentsDock } from './agents-dock';
 import { mountChangesView, type ChangesView } from './changes-view';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
@@ -194,6 +199,15 @@ let transientId = -1;
 const savedMarkdownSources = new WeakMap<HTMLElement, string>();
 let olderMessagesRequest: { sessionId: string; generation: number; beforeId: number } | undefined;
 const pendingApprovals = new Set<string>();
+/** Computer use in the shell: its approval cards, the "using the computer" strip and the bypass indicator (src/computer-use.ts). */
+const computerUse = createComputerUse({
+  call, listen: callback => (subscribe as unknown as (name: string, callback: (event: { sessionId?: string | null } | null) => void) => Promise<() => void>)('computer-use-changed', callback),
+  changed: threads => {
+    if (!threads || threads.includes(state.sessionId)) renderComputerUse();
+    syncBypassIndicator(); scheduleNavigation();
+  },
+  arrived: approval => { if (approval.threadId !== state.sessionId) notify(`${(state.sessions.find(s => s.id === approval.threadId)?.title ?? 'Task').replace(/ · You$/, '')} needs approval to use the computer`); },
+});
 const configuringSessions = new Set<string>();
 const modelCatalogs = new Map<ProviderId, { expires: number; pending: Promise<ProviderModel[]> }>();
 let slashPicker: ReturnType<typeof mountSlashCommands> | undefined;
@@ -522,7 +536,7 @@ $app.innerHTML = `<div class="workspace" data-tauri-drag-region>
     <div class="sidebar-bottom"><button data-action="connect-phone" title="Connect phone" aria-label="Connect phone" aria-haspopup="dialog">${icon('phone')}</button>${button('rail-github', 'Pull requests and issues', 'pull')}<button data-action="settings" title="Settings (${shortcut(',')})" aria-label="Settings">${icon('settings')}</button></div>
   </aside>
   <main class="main-pane">
-    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}</div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
+    <header class="workspace-header" data-tauri-drag-region="deep"><div class="header-leading" data-tauri-drag-region>${button('toggle-sidebar', 'Hide sidebar', 'sidebar', 'sidebar-toggle', 'id="sidebar-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-keyshortcuts="Meta+B Control+B"')}<span id="view-divider" class="header-divider" aria-hidden="true" hidden></span><div id="breadcrumb" class="breadcrumb" data-tauri-drag-region></div></div><div class="header-actions">${preview ? '<span class="preview-status">Browser preview · sample data</span>' : ''}<button type="button" id="cu-bypass-indicator" class="cu-bypass-indicator" data-action="settings-page" data-id="computer" aria-label="Bypass all permissions is on for computer use. Open the setting." title="Computer use: Bypass all permissions is on" hidden>${icon('alert').replace('<svg ', '<svg data-state-tone="danger" ')}<span>Bypass on</span></button></div><div id="agents-dock-host"></div><div id="action-dock" class="action-dock" role="toolbar" aria-label="Workspace actions" aria-orientation="vertical" data-tauri-drag-region="false"><div class="action-dock-group" data-group="panels">${button('toggle-inspector', 'Toggle inspector', 'panel', 'active', 'id="inspector-toggle" aria-keyshortcuts="Meta+Shift+B Control+Shift+B"', `Toggle inspector (${shortcut('B', true)})`)}${button('terminal', 'Toggle terminal', 'terminal', '', 'id="terminal-toggle" aria-controls="terminal-drawer" aria-expanded="false" aria-keyshortcuts="Meta+J Control+J"', `Toggle terminal (${shortcut('J')})`)}${button('browser', 'Open browser', 'globe', '', 'id="browser-toggle"')}${button('moodboards', 'Project moodboards', 'images')}<button type="button" id="agents-toggle" class="agents-toggle" aria-label="Agents" aria-haspopup="dialog" aria-expanded="false" aria-controls="agents-flyout" data-dock-notip hidden>${icon('team')}<b class="dock-badge" aria-hidden="true" hidden></b></button></div><div class="action-dock-group" data-group="actions"><button type="button" class="header-run" id="run-project-button" data-action="run-project" aria-label="Run project" title="Run pandacode-run.sh" hidden>${icon('play')}<span>Run</span></button>${button('deploy', 'Deploy', 'upload', '', 'id="deploy-button" aria-haspopup="dialog"')}${button('task-menu', 'Task actions', 'more', '', 'id="task-menu-trigger" aria-haspopup="dialog" aria-expanded="false"')}</div><div class="action-dock-group" data-group="status"><button type="button" id="update-status" class="update-status" hidden>${icon('refresh')}<span>Restart to update</span></button></div></div><div id="agents-flyout" class="agents-flyout" data-tauri-drag-region="false" hidden><div id="subagents-host" class="subagents-host" hidden></div><div id="lineage-host" class="lineage-host"></div></div></header>
     <div class="work-area"><section id="project-board" class="project-board" aria-label="Project board" hidden></section><section id="github-hub" aria-label="GitHub" hidden></section><section class="conversation-pane"><div id="task-details-heading" class="task-details-heading" hidden></div><aside id="progress-pip" class="progress-pip" aria-label="Visual progress" hidden></aside><div id="transcript" class="transcript" role="log" aria-label="Conversation" aria-live="off"></div><div id="composer-area" class="composer-area"></div><div id="composer-live" class="sr-only" role="status" aria-live="polite"></div></section></div>
     <div id="terminal-drawer" class="terminal-drawer" hidden><div class="drawer-heading"><span>${icon('terminal')}<span id="terminal-project" class="muted"></span></span><div class="terminal-tabs" role="tablist" aria-label="Terminal tabs"></div><div class="terminal-heading-actions"><button class="icon-button" data-terminal-action="new" aria-label="New terminal" title="New terminal">${icon('plus')}</button><button class="icon-button" data-terminal-action="minimize" aria-label="Minimize terminal" title="Minimize terminal">${icon('minimize')}</button><button class="icon-button" data-terminal-action="close" aria-label="Close terminal" title="Close terminal" aria-haspopup="dialog">${icon('close')}</button></div></div><div id="terminal-host"></div></div>
   </main>
@@ -654,6 +668,44 @@ const fileTabs = createFileTabs({
   focusConversation: () => document.querySelector<HTMLElement>('#prompt')?.focus(),
   emptied: () => { if (state.inspectorTab === 'file') { state.inspectorTab = threadDefault(inspectorTabs); renderInspector(); } },
 });
+/* Code review (docs/code-review.md): the findings card in a review thread's transcript, the start dialog and the
+ * project's review skill. The dialogs load on first use; the card's styles are in review.css. */
+const reviewCards = createReviewCards({
+  call, notify, report,
+  running: id => isRunning(id),
+  projectOf: id => state.sessions.find(task => task.id === id)?.projectId,
+  openFile: (sessionId, path, line) => run(openFile(path, 'file', false, workspaceContext(state.sessions.find(task => task.id === sessionId)), false, line)),
+  rereview: (sessionId, activityId) => run(openReviewStart(state.sessions.find(task => task.id === sessionId), { threadId: sessionId, activityId })),
+  openSkill: projectId => run(openReviewSkillFor(projectId)),
+});
+/** The agent a review or a learning thread runs with: the thread's own, else the default for new tasks. */
+function reviewAgent(task?: Session): { provider: string; model: string; label: string } {
+  if (task) return { provider: task.provider, model: task.model ?? '', label: `${shortProvider(task.provider)} · ${modelLabel(task, false)}` };
+  const harness = state.providers.find(p => p.id === state.defaultProvider && p.installed) ?? state.providers.find(p => p.installed) ?? state.providers[0];
+  if (!harness) throw new Error('Open Settings to check your installed agents.');
+  return { provider: harness.id, model: rememberedModel(harness.id), label: shortProvider(harness.id) };
+}
+/** Opens the review start dialog for a thread's checkout, or the open project's folder without one. */
+async function openReviewStart(task = session(), rereview?: { threadId: string; activityId: string }, projectId?: string): Promise<void> {
+  const source = task && !chatTask(task) ? task : undefined;
+  const target = state.projects.find(p => p.id === (source?.projectId ?? projectId ?? state.projectId));
+  if (!target || isChatProject(target)) { notify('Open a project to review its changes.'); return; }
+  const agent = reviewAgent(source);
+  const { openReviewStart: open } = await import('./review-start');
+  open({ modal, closeModal, call, started: async id => { await reloadSessions(); if (state.view !== 'conversation') setWorkspaceView('conversation'); await selectSession(id); } }, {
+    projectId: target.id, projectName: target.name, ...(source ? { sourceSessionId: source.id } : {}),
+    where: source?.worktreePath ? 'this thread’s worktree' : `${target.name}’s folder`,
+    provider: agent.provider, model: agent.model, agentLabel: agent.label, ...(rereview ? { rereview } : {}),
+    ...(rereview ? { mode: reviewCards.state(rereview.threadId)?.started?.mode } : {}),
+  });
+}
+/** Opens a project's review skill. */
+async function openReviewSkillFor(projectId = session()?.projectId ?? state.projectId): Promise<void> {
+  const target = state.projects.find(p => p.id === projectId);
+  if (!target || isChatProject(target)) { notify('Open a project to see its review skill.'); return; }
+  const { openReviewSkill } = await import('./review-skill');
+  await openReviewSkill({ modal, call, learner: () => reviewAgent(), openThread: async id => { closeModal(); if (!state.sessions.some(task => task.id === id)) await reloadSessions(); await selectSession(id); } }, target);
+}
 const pullView = createPullView({
   call,
   openUrl: url => call('open_external_url', { url }),
@@ -1123,12 +1175,26 @@ function workspaceKey(): string { return `${state.projectId}:${session()?.worktr
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 function workspacePath(): string { return session()?.worktreePath ?? project()?.path ?? ''; }
+// Images a reply shows. A task on another computer can only show images from its checkout there.
+configureChatImages((context, path) => {
+  const remote = context.sessionId && state.sessions.find(task => task.id === context.sessionId)?.remoteDevice;
+  if (!remote) return call<ChatImage>('chat_image', { ...context, path });
+  if (/^(?:[\\/]|[a-z]:[\\/])/i.test(path)) return Promise.reject(new Error(`This image is on ${remote.name}, outside the task's folder.`));
+  return call<string>('remote_workspace_image', { sessionId: context.sessionId, path }).then(url => ({ url, name: path.split(/[\\/]/).pop() || 'Image', path }));
+});
+installChatImageClicks();
+async function viewImageFile(context: FileLinkContext, path: string, opener: HTMLElement | null): Promise<void> {
+  const [image, viewer] = await Promise.all([loadChatImage(context, path), import('./image-viewer')]);
+  viewer.openImageViewer([{ name: image.name, src: image.url, path: image.path }], 0, opener);
+}
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
   resolve: (context, paths) => call<ResolvedFile[]>('resolve_workspace_files', { ...context, paths }),
   open: async (context, file) => {
     try {
-      if (file.previewable && !OPENS_IN_TAB.test(file.path)) await previewFile(file.path, context);
+      // An image outside the project (a screenshot saved to /tmp) has no file tab: it opens in the viewer.
+      if (file.external) await viewImageFile(context, file.path, document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      else if (file.previewable && !OPENS_IN_TAB.test(file.path)) await previewFile(file.path, context);
       else await openFile(file.path, 'file', false, context);
     } catch (error) { report(error); }
   },
@@ -1250,7 +1316,7 @@ function finishLiveMessage(current: Stream, sessionId: string): void {
   current.tools.push({ key: current.retainedMessageKey, content: current.text.length > 16384 ? current.text.slice(0, 16384) + '\n[Activity preview truncated]' : current.text, commentary: true });
   trimLiveActivity(current, sessionId); current.revision++;
 }
- function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes' })[id]; }
+ function shortProvider(id: ProviderId): string { return ({ claude: 'Claude', codex: 'Codex', kimi: 'Kimi', opencode: 'OpenCode', glm: 'GLM', antigravity: 'Antigravity', grok: 'Grok', mimo: 'MiMo', pi: 'Pi', deepseek: 'DeepSeek', commandcode: 'Command Code', cline: 'Cline', kilo: 'Kilo', omp: 'omp', 'github-copilot': 'GitHub Copilot CLI', muse: 'Muse Code', devin: 'Devin', zcode: 'ZCode', hermes: 'Hermes', cursor: 'Cursor' })[id]; }
 function selectedModel(s: Session): ProviderModel { return provider(s.provider)?.models.find(model => model.id === (s.model || 'default')) ?? fallbackModel(s.provider, s.model); }
 function modelLabel(s?: Session, withEffort = true): string {
   if (!s) return 'Default model';
@@ -1515,7 +1581,7 @@ async function adaptPickerToComputer(task: Session, deviceId: string, name: stri
 /** Whether a task needs you, as its sidebar row and board card say it: a state, its full label, and the word shown. */
 function taskSignal(s: Session, now: number): { status: string; statusLabel: string; word: string } {
   const live = state.streams.get(s.id), answer = Boolean(live?.inputs.size);
-  const status = live && (live.approvals.size || live.inputs.size) || s.status === 'waiting_approval' ? 'attention' : isRunning(s.id) && !teamHeld(s.id) ? 'running' : limitActive(s, now) ? 'limited' : FAILED_STATUS.has(s.status) ? 'failed' : '';
+  const status = live && (live.approvals.size || live.inputs.size) || s.status === 'waiting_approval' || computerUse.waiting(s.id) ? 'attention' : isRunning(s.id) && !teamHeld(s.id) ? 'running' : limitActive(s, now) ? 'limited' : FAILED_STATUS.has(s.status) ? 'failed' : '';
   const statusLabel = status === 'attention' ? answer ? 'Needs your answer' : 'Needs approval' : status === 'limited' ? `Usage limit · ${resetLabel(s.limitedUntil, now)}` : status === 'failed' ? s.status === 'interrupted' ? 'Interrupted' : 'Failed' : 'Running';
   // States that need you say so in a word; running shows its clock, the rest their age.
   const word = status === 'attention' ? answer ? 'Answer' : 'Approval' : status === 'failed' ? statusLabel : status === 'limited' ? (limitReset(s.limitedUntil, now) ? `Limited · ${limitReset(s.limitedUntil, now)}` : 'Limited') : '';
@@ -2018,7 +2084,8 @@ function renderTranscript(preservePosition = false): void {
   const traceReopened = Boolean(liveTrace?.open && liveTrace.dataset.folded !== undefined && liveTrace.dataset.closing === undefined);
   const previousMarkdown = new Map([...transcript.querySelectorAll<HTMLElement>('[data-markdown]')]
     .map(node => [node.dataset.markdown!, node]));
-  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="suggest" data-text="Review the current changes for bugs and suggest improvements.">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => turnHtml(turn, s.id, Boolean(bot))).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div>`;
+  transcript.innerHTML = `${state.messages.length === 0 && !bot ? '<div class="empty-conversation"><h2>What would you like to do?</h2><div class="prompt-suggestions"><button data-action="suggest" data-text="Explore this project and explain its architecture.">Explore this project '+icon('chevron')+'</button><button data-action="review-start" aria-haspopup="dialog">Review my changes '+icon('chevron')+'</button></div></div>' : ''}${saved.map(turn => turnHtml(turn, s.id, Boolean(bot))).join('')}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div><div id="team-progress-host" class="turn-changes-row" hidden></div><div id="review-host" class="review-host" hidden></div>`;
+  reviewCards.attach(transcript.querySelector<HTMLElement>('#review-host'), s.id);
   paintSavedMarkdown(transcript, state.messages, previousMarkdown, workspaceContext(), followTranscript);
   watchReplies(transcript);
   reusableMarkdown = previousMarkdown;
@@ -2309,6 +2376,7 @@ function loadSentImage(id: string): void {
     sentImages.set(id, url);
     for (const img of document.querySelectorAll<HTMLImageElement>(`img[data-prompt-image="${id}"]`)) {
       img.src = url; img.hidden = false;
+      img.closest('.prompt-chip')?.classList.add('has-preview');
       if (img.nextElementSibling?.matches('svg.icon')) img.nextElementSibling.remove();
     }
   }).catch(() => { /* The chip keeps its icon and still opens the block's text. */ });
@@ -2321,7 +2389,18 @@ async function openMessageAttachment(element: HTMLElement): Promise<void> {
   if (item.kind === 'github') { await call('open_external_url', { url: item.url }); return; }
   if (item.kind === 'image') {
     const url = item.imageId ? sentImages.get(item.imageId) : null;
-    if (url) { modal(item.name, `<img class="message-attachment-image" src="${escape(url)}" alt="${escape(item.name)}">`, 'message-attachment-dialog'); return; }
+    if (url) {
+      // Every image this message carries, so the arrows step through them.
+      const images = parseAttachments(contextBlocks(message!.content).blocks).flatMap(other => {
+        const src = other.kind === 'image' && other.imageId ? sentImages.get(other.imageId) : null;
+        return other.kind === 'image' && src ? [{ name: other.name, src, id: other.imageId }] : [];
+      });
+      // The message may be redrawn (and renumbered once saved) while the viewer is open; focus returns to the chip showing this image.
+      const panel = element.closest('.btw-panel') ? '.btw-panel ' : '';
+      const chip = (): HTMLElement | null => element.isConnected ? element : [...document.querySelectorAll<HTMLElement>(`${panel}.message-attachments img[data-prompt-image="${item.imageId}"]`)].pop()?.closest<HTMLElement>('.prompt-chip') ?? null;
+      (await import('./image-viewer')).openImageViewer(images, Math.max(0, images.findIndex(image => image.id === item.imageId)), chip);
+      return;
+    }
     modal(item.name, `<p class="dialog-description">This image is no longer stored. Here is what was sent with it.</p><pre class="message-attachment-raw">${escape(item.raw)}</pre>`, 'message-attachment-dialog'); return;
   }
   if (item.kind === 'raw') { modal(item.name, `<pre class="message-attachment-raw">${escape(item.raw)}</pre>`, 'message-attachment-dialog'); return; }
@@ -2749,13 +2828,11 @@ function stepImage(tool: ToolActivity): string {
   const match = /"(?:file_path|path|image_path)"\s*:\s*"([^"]+\.(?:png|jpe?g|gif|webp))"/i.exec(tool.input) ?? /^\s*(\S+\.(?:png|jpe?g|gif|webp))\s*$/i.exec(tool.input);
   return match?.[1] ?? '';
 }
-const stepImages = new Map<string, Promise<string | null>>();
 function loadStepImage(label: HTMLElement): void {
-  const image = label.querySelector<HTMLImageElement>('img[data-thumb]'), sessionId = state.sessionId;
+  const image = label.querySelector<HTMLImageElement>('img[data-thumb]');
   if (!image) return;
-  const path = image.dataset.thumb!, key = sessionId + '\0' + path;
-  if (!stepImages.has(key)) stepImages.set(key, call<string>('workspace_image', { sessionId, path }).then(url => url.startsWith('data:image/') ? url : null, () => null));
-  void stepImages.get(key)!.then(url => { if (url && image.isConnected) { image.src = url; image.hidden = false; } });
+  // The transcript's own image rule and cache, so a screenshot the agent reads from outside the project shows too.
+  void loadChatImage(workspaceContext(), image.dataset.thumb!).then(loaded => { if (image.isConnected) { image.src = loaded.url; image.hidden = false; } }, () => { /* The step reads fine without its thumbnail. */ });
 }
 function workingLabel(current: Stream): string {
   let label = current.inputs.size ? 'Waiting for your answer' : current.approvals.size ? 'Waiting for approval' : current.status;
@@ -2814,6 +2891,32 @@ function renderApprovalBar(): void {
   host.innerHTML = html;
   if (!filled) approvalGroupsOpen.delete(sessionId);
   if (appeared) settleUnfolded(host);
+}
+/** The open thread's computer-use approval cards and its "using the computer" strip, above the prompt. */
+let computerUseShown = { sessionId: '', filled: false };
+function renderComputerUse(): void {
+  const cards = document.querySelector<HTMLElement>('#cu-approval'), strip = document.querySelector<HTMLElement>('#cu-activity');
+  const sessionId = state.sessionId;
+  if (cards) {
+    const html = computerUse.cardHtml(sessionId), filled = Boolean(html);
+    const appeared = filled && computerUseShown.sessionId === sessionId && !computerUseShown.filled;
+    computerUseShown = { sessionId, filled };
+    if (!showsHtml(cards, html)) {
+      const focused = cards.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.decision : undefined;
+      cards.innerHTML = html;
+      if (focused) cards.querySelector<HTMLElement>(`[data-decision="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+      if (appeared) settleUnfolded(cards);
+    }
+  }
+  if (strip) { const html = computerUse.activityHtml(sessionId); if (!showsHtml(strip, html)) strip.innerHTML = html; }
+}
+function syncBypassIndicator(): void {
+  const indicator = document.querySelector<HTMLElement>('#cu-bypass-indicator');
+  if (indicator) indicator.hidden = !computerUse.bypass();
+}
+/** The bypass confirmation in the shared dialog; true only on an explicit confirm. */
+function confirmComputerUseBypass(): Promise<boolean> {
+  return confirmBypassIn(modal('Bypass all computer-use permissions?', bypassDialogBody(), 'cu-bypass-dialog'), closeModal);
 }
 /** A task's pending approvals as the bar above its prompt. */
 function taskApprovalsHtml(sessionId: string): string {
@@ -2903,10 +3006,10 @@ function renderComposer(): void {
   }
   // Approvals sit above everything that rides on the prompt, the context bar included.
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
-  $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="approval-bar"></div>');
+  $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="approval-bar"></div><div id="cu-approval"></div><div id="cu-activity"></div>');
   $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNotes.has(s.id) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
-  renderApprovalBar(); renderBotFailover(); syncOrchestration(); resizePrompt();
+  renderApprovalBar(); renderComputerUse(); renderBotFailover(); syncOrchestration(); resizePrompt();
   trayStateChanged();
   $('#transcript').toggleAttribute('data-running', running);
   void github.status(s.projectId);
@@ -4626,7 +4729,8 @@ function onAgent(event: AgentEvent): void {
   queueMicrotask(() => btwPanel.event(event.sessionId, event.kind));
   if (botsView) queueMicrotask(() => botsView?.agent(event.sessionId, event.kind));
   if ((event.kind === 'done' || event.kind === 'turn_start') && botForThread()) queueMicrotask(renderHeader);
-  if (event.kind === 'done') tilePages.delete(event.sessionId);
+  if (event.kind === 'done') { tilePages.delete(event.sessionId); computerUse.turnEnded(event.sessionId); }
+  if (event.kind === 'tool') computerUse.toolEvent(event);
   queueMicrotask(() => tiles.event(event.sessionId));
   if (deletedSessions.has(event.sessionId)) return;
   // Managed workers are deliberately absent from sidebar/board task summaries.
@@ -5059,6 +5163,7 @@ function showChangesView(target: HTMLElement, key: string): void {
       notify,
       choose: (anchor, title, items, onSelect) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, onSelect: id => { closeChoiceMenu(); onSelect(id); } }),
       worktree: () => worktrees.openDialog(newTaskView() ? 'attach' : 'new'),
+      review: () => run(openReviewStart()),
     });
     changesViewKey = key;
   }
@@ -5211,14 +5316,14 @@ async function previewFile(path: string, context = workspaceContext(), active?: 
   if (!browserPanel) throw new Error('Browser could not be opened.');
   await browserPanel.navigate(file.url);
 }
-async function openFile(path: string, kind: 'file' | 'diff', staged = false, context = workspaceContext(), source = false): Promise<void> {
+async function openFile(path: string, kind: 'file' | 'diff', staged = false, context = workspaceContext(), source = false, line?: number): Promise<void> {
   const p = project(); if (!p) return;
   // Files open as tabs in the inspector's Open files view beside their task's conversation.
   if (kind === 'file') {
     if (context.sessionId && context.sessionId !== state.sessionId) await selectSession(context.sessionId);
     if (context.sessionId && context.sessionId !== state.sessionId) return;
     if (state.view !== 'conversation' && !state.boardPanel) setWorkspaceView('conversation');
-    fileTabs.open(path, context, source);
+    fileTabs.open(path, context, source, line);
     ++fileRequest; inspectorSuppressed = false; state.inspector = true; state.inspectorTab = 'file'; state.selectedKind = ''; renderInspector(); return;
   }
   const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
@@ -5765,10 +5870,12 @@ async function showProjectMenu(anchor: HTMLElement, id: string, point?: { x: num
   if (!project) return;
   const used = userProjects().filter(other => other.id !== id && other.color).map(other => other.color!);
   await showChoices(anchor, { title: `${project.name}: project actions`, point, actions: true, width: 280, items: [
-    { id: 'new', label: 'New task', icon: 'plus' },
+    { id: 'new', label: 'New thread', icon: 'plus' },
     ...(folders ? [{ id: 'collapse', label: 'Collapse other projects', icon: 'folder' }] : []),
     ...projectColorChoices(project.color, used),
     { id: 'reveal', label: isMac ? 'Reveal in Finder' : isWindows ? 'Show in Explorer' : 'Open folder', icon: 'folder', separator: true },
+    { id: 'review', label: 'Review changes…', icon: 'search' },
+    { id: 'review-skill', label: 'Review skill…', icon: 'spark' },
     { id: 'remove', label: 'Remove project…', icon: 'trash', danger: true, separator: true },
   ], onSelect: async choice => {
     const color = pickedProjectColor(choice);
@@ -5776,6 +5883,8 @@ async function showProjectMenu(anchor: HTMLElement, id: string, point?: { x: num
     closeChoiceMenu();
     if (color !== undefined) { await setProjectColor(id, color); return; }
     if (choice === 'new') { await createTask(id); return; }
+    if (choice === 'review') { const open = session(); await openReviewStart(open?.projectId === id ? open : undefined, undefined, id); return; }
+    if (choice === 'review-skill') { await openReviewSkillFor(id); return; }
     if (choice === 'reveal') { await call('reveal_path', { path: project.path }); return; }
     if (choice === 'remove') { showRemoveProject(project); return; }
     for (const other of userProjects()) if (other.id !== id) state.collapsedFolders.add(other.id);
@@ -5967,6 +6076,10 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       cloud: { call, listen: (name, callback) => subscribe(name, callback) },
       skills: { call, projects: () => userProjects().map(p => ({ id: p.id, name: p.name })), activeProject: () => project()?.id ?? '' },
       remote: remoteHost,
+      computerUse: {
+        call, confirmBypass: confirmComputerUseBypass, threadTitle: id => state.sessions.find(s => s.id === id)?.title,
+        listen: callback => (subscribe as unknown as (name: string, callback: () => void) => Promise<() => void>)('computer-use-changed', callback),
+      },
       schedules: { intent, openThread: id => { closeSettings(); run(selectSession(id, true)); } },
       embed: {
         colors: async target => (await import('./theme-settings')).mountThemeSettings(target, { call, notify, chooseVsix: () => import('./bridge').then(bridge => bridge.chooseVsix()) }),
@@ -5983,6 +6096,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
         providerConnections: async target => (await import('./provider-settings')).mountProviderSettings(target, async () => { modelCatalogs.clear(); await discoverSettingsProviders(); renderComposer(); }, { harnesses: state.providers.map(p => ({ id: p.id, name: p.name, installed: p.installed })), saved: onNamedConnections }),
         openCodeModels: async target => (await import('./opencode-model-settings')).mountOpenCodeModels(target, () => invalidateModels('opencode')),
         harnessPrivacy: async target => (await import('./harness-privacy')).mountHarnessPrivacy(target),
+        keepAwake: async target => (await import('./keep-awake')).mountKeepAwake(target),
       },
       close: closeSettings,
     });
@@ -6969,7 +7083,7 @@ const settingsPageCommands = () => SECTIONS.flatMap(section => section.pages.map
 /** Every whitespace-separated word of the query appears somewhere in the text (case-insensitive). */
 const matchesWords = (text: string, query: string): boolean => { const hay = text.toLowerCase(); return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word)); };
 function renderCommands(query: string): void {
-  const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'connect-phone', label: 'Connect phone', icon: 'phone', shortcut: '', keywords: 'quick connect cloudflare qr pair mobile remote access' }, { action: 'legacy-connect', label: 'Show or hide PandaCode Connect (GitHub)', icon: 'github', shortcut: '', keywords: 'older shared relay legacy remote access sign in' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'toggle-bots-view', label: sidebarView === 'bots' ? 'Back to threads in the sidebar' : 'Bots in the sidebar', icon: 'bot', shortcut: '', keywords: 'show bots channels' }, { action: 'support', label: 'Help & support', icon: 'help', shortcut: '' }, { action: 'toggle-theme', label: currentTheme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', icon: currentTheme() === 'dark' ? 'sun' : 'moon', shortcut: '', keywords: 'theme appearance dark light' }, { action: 'star-repository', label: 'Star PandaCode on GitHub', icon: 'github', shortcut: '', keywords: 'source code repository' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? settingsPageCommands() : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
+  const commands = [{ action: 'new-task', label: 'New thread', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'connect-phone', label: 'Connect phone', icon: 'phone', shortcut: '', keywords: 'quick connect cloudflare qr pair mobile remote access' }, { action: 'legacy-connect', label: 'Show or hide PandaCode Connect (GitHub)', icon: 'github', shortcut: '', keywords: 'older shared relay legacy remote access sign in' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'toggle-bots-view', label: sidebarView === 'bots' ? 'Back to threads in the sidebar' : 'Bots in the sidebar', icon: 'bot', shortcut: '', keywords: 'show bots channels' }, { action: 'support', label: 'Help & support', icon: 'help', shortcut: '' }, { action: 'toggle-theme', label: currentTheme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', icon: currentTheme() === 'dark' ? 'sun' : 'moon', shortcut: '', keywords: 'theme appearance dark light' }, { action: 'star-repository', label: 'Star PandaCode on GitHub', icon: 'github', shortcut: '', keywords: 'source code repository' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(project() && !isChatProject(project()) ? [{ action: 'review-start', label: 'Review my changes…', icon: 'search', shortcut: '', keywords: 'code review find issues quick deep security audit' }, { action: 'review-skill', label: 'Review skill', icon: 'spark', shortcut: '', keywords: 'code review lessons learn' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? settingsPageCommands() : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
   const tasks = listedSessions().filter(s => matchesWords(s.title, query)).slice(0, 12);
   $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(s => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(state.projects.find(p => p.id === s.projectId)?.name)} · ${shortProvider(s.provider)}</small></span></button>`).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
   $('#command-results').querySelector('button')?.classList.add('command-selected');
@@ -7043,6 +7157,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'retry-response': { const id = actionTask(element)?.id ?? state.sessionId, finishing = finishingStreams.get(id); if (finishing) await finishResponse(id, finishing); break; }
     case 'settings': case 'refresh-settings': await showSettings(); break;
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); break;
+    case 'cu-respond': await computerUse.respond(element.dataset.thread!, element.dataset.request!, element.dataset.decision as import('./computer-use-model').ComputerUseDecision); break;
+    case 'cu-activity': computerUse.toggleActivity(element.dataset.thread!); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
     case 'opencode-models': await showOpenCodeModels(); break;
@@ -7171,6 +7287,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'approval-allow-all': case 'approval-deny-all': { const sessionId = actionTask(element)?.id ?? state.sessionId; for (const id of [...state.streams.get(sessionId)?.approvals.keys() ?? []]) await respondApproval(sessionId, id, name === 'approval-allow-all'); break; }
     case 'approval-group': { const id = actionTask(element)?.id ?? state.sessionId; if (!approvalGroupsOpen.delete(id)) approvalGroupsOpen.add(id); renderApprovalBar(); btwPanel.refresh(); break; }
     case 'approval-details': { const key = (actionTask(element)?.id ?? state.sessionId) + element.dataset.request; if (!approvalDetails.delete(key)) approvalDetails.add(key); renderApprovalBar(); btwPanel.refresh(); break; }
+    case 'review-start': await openReviewStart(); break;
+    case 'review-skill': await openReviewSkillFor(); break;
     case 'suggest': { const prompt = document.querySelector<HTMLTextAreaElement>('#prompt'); if (prompt) { prompt.value = element.dataset.text!; prompt.focus(); } break; }
   }
 }
@@ -7359,12 +7477,18 @@ if (localStorage.getItem('pandacode.compact') === 'true') document.body.classLis
 function refreshFileIcons(): void { if (state.inspector && state.inspectorTab === 'files' && !state.selectedFile) renderInspector(); }
 async function boot(): Promise<void> {
   await subscribe('agent-event', onAgent);
+  run(computerUse.start());
   await subscribe('provider-models-changed', event => invalidateModels(event.provider));
   await subscribe('architect-event', onArchitect);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
   await subscribe('sessions-deleted', event => removeDeletedSessions(event.sessionIds));
   await subscribe('sessions-changed', () => run(reloadSessions()));
   await subscribe('project-changed', projectChanged);
+  // A review thread's findings or ratings, or a project's review skill, changed (here, in another window, or by its agent).
+  await subscribe('review-changed', event => {
+    reviewCards.changed(event?.sessionId);
+    if (document.querySelector('.review-skill')) void import('./review-skill').then(({ refreshReviewSkill }) => refreshReviewSkill(event?.projectId, state.projects.find(p => p.id === event?.projectId)?.name ?? '')).catch(report);
+  });
   // A side chat expired, was closed or became a full thread: its thread's panel re-reads its list.
   await subscribe('side-chats-changed', event => { if (event.parentId && sideChatsLoaded.has(event.parentId)) run(loadSideChats(event.parentId)); });
   await subscribe('mirror-messages' as 'queue-changed', (event: { sessionId: string; older?: boolean }) => run(mirrorMessages(event)));
