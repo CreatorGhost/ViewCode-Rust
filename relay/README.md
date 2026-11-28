@@ -70,6 +70,11 @@ how a device gets its token differs (`src/self.ts`, contract in
   admin device; `pairings` offers `{ codeHash, ttlSeconds ≤ 300 }` or cancels the waiting ones.
 - `POST /v1/self/pair` `{ code, device }` needs no account: the SHA-256 of `code` must match a
   waiting pairing, which is then spent. Unknown, used and expired codes get the same `401`.
+- A device that redeems a code it already spent (its reply was lost) gets the same
+  registration back for 10 minutes past the code's expiry (`REDEEM_AGAIN_MS`; schema 6 adds
+  `pairings.used_by`); anyone else gets the usual `401`.
+- The object keeps an alarm at the next pairing end (`nextExpiryMs`), so a connected, idle
+  phone is cut off on time; a frame to a lapsed device ends it at once.
 - Only the admin device hosts, removes other devices or deletes the deployment's state; a
   pairing never registers under the admin device's id. `/v1/auth/github` is `404` here, and
   `/v1/self/*` is `404` on the shared relay.
@@ -77,7 +82,7 @@ how a device gets its token differs (`src/self.ts`, contract in
 ## Develop
 
 ```sh
-npm run typecheck   # tsc for the Worker and for the tests
+npm run typecheck   # tsc for the Worker, the tests and the end-to-end test
 npm test            # node --test (needs Node 22.18+ for TypeScript stripping)
 npx wrangler dev    # local; put SESSION_SECRET=... in .dev.vars
 ```
@@ -86,5 +91,6 @@ npx wrangler dev    # local; put SESSION_SECRET=... in .dev.vars
 |---|---|
 | `src/index.ts` | Routes, auth rate limits, GitHub sign-in, token check |
 | `src/self.ts` | Self-hosted mode: host secret, pairing rules, its routes (pure; `test/self.test.ts`) |
+| `test/e2e.test.ts`, `test/harness/` | Quick connect end to end with no network: the real Worker and Durable Object in process (`harness/edge.ts` stands in for its SQLite, alarm and hibernatable sockets; `register.mjs` maps `cloudflare:workers`), the phone app's client modules at both ends, a test clock. Needs `npm ci` in `../mobile` too |
 | `src/account.ts` | Durable Object: device rows, hibernating WebSockets, forwarding, presence |
 | `src/token.ts`, `body.ts`, `config.ts`, `policy.ts`, `validate.ts`, `bucket.ts`, `frames.ts`, `github.ts`, `limits.ts` | Pure logic, unit tested |

@@ -573,11 +573,17 @@ fn not_installed(provider: &str, host: &str, installed: bool) -> Result<()> {
 /// folders the app searches; `providers::discover` would also run `--version` on all of them
 /// (2-4 s) just to read a list this check ignores.
 pub(crate) async fn require_installed(provider: &str) -> Result<()> {
-    // This computer's user, and its organization, decide which harnesses it starts.
-    crate::launch_gate::allow(provider).map_err(|refused| format!("{refused} (on {})", super::config::device_name()))?;
+    admit_turn(provider)?;
     let id = provider.to_owned();
     let installed = tauri::async_runtime::spawn_blocking(move || crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id) && crate::providers::executable(&id).is_some()).await.map_err(|e| e.to_string())?;
     not_installed(provider, &super::config::device_name(), installed)
+}
+
+/// The launch gate for a turn another device asks for: this computer's user, and its
+/// organization, decide which harnesses it starts. The refusal names this computer, so a
+/// phone shows where to turn the agent on ("… (on Ada's Mac)"), not its own settings.
+pub(crate) fn admit_turn(provider: &str) -> Result<()> {
+    crate::launch_gate::allow(provider).map_err(|refused| format!("{refused} (on {})", super::config::device_name()))
 }
 
 /// Starts the task, reporting each stage to the viewer, and the failure as `error`.

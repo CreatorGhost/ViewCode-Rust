@@ -35,6 +35,10 @@ export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const MAX_PENDING_PAIRINGS = 8;
 /** Used and expired rows are kept this long, so a replay is still recognised as one. */
 const PAIRING_KEEP_MS = 60 * 60 * 1000;
+/** The device that spent a code may redeem it again until this long after the code's own
+ * expiry, and gets its credential again: a phone whose reply was lost (the network dropped,
+ * the app was closed) retries instead of needing a new code. Nobody else ever can. */
+export const REDEEM_AGAIN_MS = 10 * 60 * 1000;
 
 const enc = new TextEncoder();
 const json = (body: unknown, status = 200) =>
@@ -111,12 +115,14 @@ export interface PairingRow {
   code_hash: string;
   expires_at: number;
   used_at: number | null;
+  /** Who spent it (`redeemer`): the same device may redeem it again (`REDEEM_AGAIN_MS`). */
+  used_by?: string | null;
 }
 
 export interface PairingStore {
   get(codeHash: string): PairingRow | undefined;
   insert(row: PairingRow): void;
-  markUsed(codeHash: string, at: number): void;
+  markUsed(codeHash: string, at: number, by: string): void;
   /** Deletes rows that expired before `before`. */
   prune(before: number): void;
   /** Rows not used and not expired at `now`. */
@@ -125,7 +131,11 @@ export interface PairingStore {
   cancel(): void;
 }
 
-export type PairingVerdict = "ok" | "unknown" | "expired" | "used";
+/** `again`: the device that spent this code redeemed it once more (its first reply was lost). */
+export type PairingVerdict = "ok" | "again" | "unknown" | "expired" | "used";
+
+/** Who redeems: a device id with the key it registers. Another key under the same id is someone else. */
+export const redeemer = (device: { id: string; publicKey: string }): string => `${device.id.toLowerCase()}|${device.publicKey}`;
 
 export const isCodeHash = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 /** What the phone sends: base64url of a SHA-256 digest (see docs/remote-access.md, Quick connect). */
@@ -153,17 +163,26 @@ export function offerPairing(store: PairingStore, row: PairingRow, nowMs: number
   return null;
 }
 
-export function pairingVerdict(row: PairingRow | undefined, nowMs: number): PairingVerdict {
+export function pairingVerdict(row: PairingRow | undefined, nowMs: number, by?: string): PairingVerdict {
   if (!row) return "unknown";
-  if (row.used_at !== null) return "used";
+  if (row.used_at !== null) return by !== undefined && row.used_by === by && nowMs < row.expires_at + REDEEM_AGAIN_MS ? "again" : "used";
   return row.expires_at > nowMs ? "ok" : "expired";
 }
 
-/** Single use: an `ok` verdict marks the row used before returning. */
-export function redeemPairing(store: PairingStore, codeHash: string, nowMs: number): PairingVerdict {
-  const verdict = pairingVerdict(store.get(codeHash), nowMs);
-  if (verdict === "ok") store.markUsed(codeHash, nowMs);
+/** Single use: an `ok` verdict marks the row used (by `by`) before returning. Only the same
+ * device redeeming again gets `again`; for anyone else a spent code is `used`. */
+export function redeemPairing(store: PairingStore, codeHash: string, nowMs: number, by: string): PairingVerdict {
+  const verdict = pairingVerdict(store.get(codeHash), nowMs, by);
+  if (verdict === "ok") store.markUsed(codeHash, nowMs, by);
   return verdict;
+}
+
+/** When the deployment next has to end a pairing (ms), for the Durable Object's alarm: the
+ * earliest fixed end still ahead. Rows without one (the desktop) never need it. */
+export function nextExpiryMs(rows: Iterable<{ expires_at: number }>, nowS: number): number | null {
+  let next: number | null = null;
+  for (const row of rows) if (row.expires_at > nowS && (next === null || row.expires_at < next)) next = row.expires_at;
+  return next === null ? null : next * 1000;
 }
 
 // ---- Who may do what on a self-hosted deployment ----

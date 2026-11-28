@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import { build } from '../connect/config.ts';
 import type { Account, Bot, Device, Message, Provider, ProviderModel, PullDetail, TasksList } from '../connect/types.ts';
+import type { Link, QuickComputer } from '../connect/quick-connect.ts';
 import { idleLive, type Live } from './reduce.ts';
 import { unmatched, type Sent } from './sent.ts';
 import type { Team } from './team.ts';
@@ -48,11 +49,20 @@ export interface ConnectState {
   error: string | null;
   /** Demo mode (src/demo.ts): fake data, no network. */
   demo: boolean;
+  /** Computers paired through Quick connect (their tokens stay in client.ts and the secure store). */
+  computers: PairedComputer[];
+  /** The connection in use: 'github' (PandaCode Connect), a paired computer's id, or null. */
+  active: string | null;
+  /** What the connection is doing, in the words of LINK_TEXT (src/connect/quick-connect.ts). */
+  link: Link;
 }
+
+export type PairedComputer = Omit<QuickComputer, 'token' | 'hostCode'>;
 
 export const initialState = (): ConnectState => ({
   configured: !!build, ready: false, signedIn: false, connected: false, account: null, deviceId: '',
   devices: [], tasks: {}, messages: {}, older: {}, history: {}, sent: {}, live: {}, providers: {}, models: {}, bots: {}, pulls: {}, teams: {}, outdated: {}, error: null, demo: false,
+  computers: [], active: null, link: 'connecting',
 });
 
 export const useConnect = create<ConnectState>(() => initialState());
@@ -66,7 +76,9 @@ function useRows(): DeviceRow[] {
 
 const EMPTY: never[] = [];
 
-export const useStatus = () => useConnect(useShallow(s => ({ configured: s.configured, ready: s.ready, signedIn: s.signedIn, connected: s.connected, account: s.account, error: s.error, demo: s.demo })));
+export const useStatus = () => useConnect(useShallow(s => ({ configured: s.configured, ready: s.ready, signedIn: s.signedIn, connected: s.connected, account: s.account, error: s.error, demo: s.demo, link: s.link, active: s.active })));
+/** Computers paired through Quick connect, with which one is in use. */
+export const useComputers = () => useConnect(useShallow(s => ({ computers: s.computers, active: s.active })));
 /** Every device signed in to the account. */
 export const useDevices = useRows;
 /** Other computers with remote access on: the ones the phone can open. */

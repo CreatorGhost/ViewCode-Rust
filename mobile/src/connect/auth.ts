@@ -16,7 +16,18 @@ export class SignedOut extends Error {
   constructor(readonly token: string) { super(SIGNED_OUT); }
 }
 
+/** A Quick connect computer's own relay, while the app uses it (client.ts sets it); else the build's. */
+let base: string | null = null;
+export const setRelayBase = (url: string | null) => { base = url; };
+
+/** GitHub sign-in always uses the build's shared relay and OAuth app. */
+const githubBuild = () => {
+  if (!build) throw new Error(NOT_CONFIGURED);
+  return build;
+};
+
 const config = () => {
+  if (base) return { relay: base, clientId: build?.clientId ?? '' };
   if (!build) throw new Error(NOT_CONFIGURED);
   return build;
 };
@@ -41,11 +52,11 @@ async function fetchJson(url: string, init: RequestInit, label: string): Promise
 }
 
 /** An authenticated (or, for sign-in, anonymous) relay call. 401 → SignedOut, 409 → KEY_CHANGED. */
-export async function relay(method: string, path: string, token: string | null, body?: unknown): Promise<any> {
+export async function relay(method: string, path: string, token: string | null, body?: unknown, at?: string): Promise<any> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const reply = await fetchJson(`${config().relay}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }, 'the relay');
+  const reply = await fetchJson(`${at ?? config().relay}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }, 'the relay');
   if (reply.status >= 200 && reply.status < 300) return reply.body;
   if (reply.status === 401 && token) throw new SignedOut(token);
   if (reply.status === 409 && !token) throw new Error(KEY_CHANGED);
@@ -61,7 +72,7 @@ const safe = (value: unknown): value is string => typeof value === 'string' && /
 export interface SignInCode { userCode: string; verificationUri: string; expiresIn: number; deviceCode: string; interval: number; expiresAt: number }
 
 export async function startSignIn(): Promise<SignInCode> {
-  const reply = await github('/login/device/code', `client_id=${encodeURIComponent(config().clientId)}&scope=`);
+  const reply = await github('/login/device/code', `client_id=${encodeURIComponent(githubBuild().clientId)}&scope=`);
   const { device_code, user_code, verification_uri } = reply;
   if (typeof user_code !== 'string' || typeof verification_uri !== 'string') {
     throw new Error(`GitHub did not start sign-in: ${reply.error_description ?? 'unexpected reply'}`);
@@ -80,7 +91,7 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
 /** Waits for the user to approve on GitHub; the GitHub token lives only in memory. */
 async function githubToken(code: SignInCode, signal?: AbortSignal): Promise<string> {
   let interval = code.interval;
-  const form = `client_id=${encodeURIComponent(config().clientId)}&device_code=${code.deviceCode}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code`;
+  const form = `client_id=${encodeURIComponent(githubBuild().clientId)}&device_code=${code.deviceCode}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code`;
   for (;;) {
     if (Date.now() >= code.expiresAt) throw new Error('The sign-in code expired. Start again.');
     await sleep(interval * 1000, signal);
@@ -96,7 +107,7 @@ async function githubToken(code: SignInCode, signal?: AbortSignal): Promise<stri
   }
 }
 
-function deviceName(): string {
+export function deviceName(): string {
   const name = (ExpoDevice.deviceName ?? ExpoDevice.modelName ?? 'Phone').replace(/[\u0000-\u001f\u007f]/g, '').trim();
   return [...(name || 'Phone')].slice(0, 64).join('');
 }
@@ -106,7 +117,7 @@ export async function finishSignIn(code: SignInCode, signal?: AbortSignal): Prom
   const secret = await secrets.getSecret(); // made before polling; a failed write fails sign-in
   const ghToken = await githubToken(code, signal);
   const platform = Platform.OS === 'ios' ? 'ios' : 'android';
-  const register = (id: string) => relay('POST', '/v1/auth/github', null, { githubToken: ghToken, device: { id, name: deviceName(), platform, publicKey: publicKey(secret) } });
+  const register = (id: string) => relay('POST', '/v1/auth/github', null, { githubToken: ghToken, device: { id, name: deviceName(), platform, publicKey: publicKey(secret) } }, githubBuild().relay);
   let deviceId = await secrets.getDeviceId();
   let reply;
   try {

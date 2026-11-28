@@ -1,8 +1,8 @@
-// The relay socket's reconnect waits (src/connect/socket.ts); pure so tests can import it.
-// Same as the desktop's socket.rs `backoff`.
+// The relay socket's reconnect waits (src/connect/socket-core.ts); pure so tests can import it.
+// Same as the desktop's socket.rs `backoff` and `jitter`.
 export const STABLE_MS = 30_000;
 const FIRST_BACKOFF_MS = 1000;
-const MAX_BACKOFF_MS = 60_000;
+export const MAX_BACKOFF_MS = 60_000;
 const REPLACED = 4000;
 export const REVOKED = 4001;
 
@@ -14,3 +14,6 @@ export function backoff(delay: number, outcome: { opened: boolean; upMs: number;
   const wait = outcome.code === REPLACED ? Math.max(base, MAX_BACKOFF_MS) : base;
   return [wait, Math.min(Math.max(base * 2, FIRST_BACKOFF_MS), MAX_BACKOFF_MS)];
 }
+
+/** Spreads a wait over 75–125 %, so phones that lost the relay together don't return together. */
+export const jitter = (wait: number, random: number) => Math.round(wait * (0.75 + 0.5 * Math.min(Math.max(random, 0), 1)));

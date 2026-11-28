@@ -4,7 +4,7 @@ import { randomBytes, uuid } from './crypto.ts';
 
 export const METHODS = ['subscribe', 'tasks.list', 'providers.list', 'providers.models', 'task.start', 'task.messages', 'task.send', 'task.stop', 'task.steer', 'task.configure', 'approval.respond', 'input.respond', 'projects.icons',
   'task.pull', 'task.pullDiff', 'task.pullMerge', 'task.pullDetect', 'task.changes', 'task.diff', 'bots.list', 'bot.thread', 'bot.message', 'bot.pause',
-  'task.attachment', 'task.workspaceImage', 'task.team', 'task.teamResume', 'task.workerMessages', 'task.startStatus', 'task.cancelStart'] as const;
+  'task.attachment', 'task.workspaceImage', 'task.team', 'task.teamResume', 'task.workerMessages', 'task.startStatus', 'task.cancelStart', 'pair.redeem'] as const;
 export type Method = (typeof METHODS)[number];
 
 export const TIMEOUT_MS = 20_000;
@@ -56,15 +56,24 @@ export class Replay {
   }
 }
 
-interface Call { device: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+interface Call { device: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: unknown }
+
+/** Timers for call deadlines; a test passes its clock. */
+export interface Timers { setTimeout(run: () => void, ms: number): unknown; clearTimeout(timer: unknown): void }
+const realTimers: Timers = { setTimeout: (run, ms) => setTimeout(run, ms), clearTimeout: timer => clearTimeout(timer as ReturnType<typeof setTimeout>) };
 
 /** Calls waiting for a response, keyed by request id. */
 export class Pending {
   private readonly calls = new Map<string, Call>();
+  private readonly timers: Timers;
+
+  constructor(timers: Timers = realTimers) {
+    this.timers = timers;
+  }
 
   wait(device: string, id: string, timeoutMs: number): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = this.timers.setTimeout(() => {
         this.calls.delete(id);
         reject(new Error(TIMED_OUT));
       }, timeoutMs);
@@ -76,7 +85,7 @@ export class Pending {
     const call = this.calls.get(id);
     if (!call) return;
     this.calls.delete(id);
-    clearTimeout(call.timer);
+    this.timers.clearTimeout(call.timer);
     if (error === null) call.resolve(value);
     else call.reject(new Error(error));
   }

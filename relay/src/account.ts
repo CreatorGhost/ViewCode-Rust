@@ -6,7 +6,7 @@ import { type DeviceView, errorFrame, forwardFrame, parseClientFrame, presenceFr
 import { MAX_DEVICES, MAX_PUSH_TOKENS_PER_DEVICE, RATE_LIMITED_PARSE_CHARS } from "./limits.ts";
 import { hostChanged, isStale, keyChanged, tokenCurrent } from "./policy.ts";
 import { deliverPush, parseNotifyBody, parsePushRegistration, shouldNotify, type NotifyBody } from "./push.ts";
-import { credentialExpired, deviceExpiry, isSigningKey, mayAdminister, mayPairAs, mayRevoke, newSigningKey, offerPairing, redeemPairing, relayMode, type PairingRow, type PairingStore } from "./self.ts";
+import { credentialExpired, deviceExpiry, isSigningKey, mayAdminister, mayPairAs, mayRevoke, newSigningKey, nextExpiryMs, offerPairing, redeemer, redeemPairing, relayMode, type PairingRow, type PairingStore } from "./self.ts";
 import { type DeviceInput, isUuid, parseDevice } from "./validate.ts";
 
 interface Attachment extends Bucket {
@@ -17,7 +17,7 @@ interface Attachment extends Bucket {
   joinedAt: number;
 }
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 interface Row {
   id: string;
@@ -94,7 +94,11 @@ export class Account extends DurableObject<Env> {
     if (!sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().some((c) => c.name === "expires_at")) {
       sql.exec("ALTER TABLE devices ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0");
     }
-    sql.exec("CREATE TABLE IF NOT EXISTS pairings (code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, used_at INTEGER)");
+    sql.exec("CREATE TABLE IF NOT EXISTS pairings (code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, used_at INTEGER, used_by TEXT)");
+    // used_by (schema 6): the device that spent a code may redeem it again after a lost reply.
+    if (!sql.exec<{ name: string }>("PRAGMA table_info(pairings)").toArray().some((c) => c.name === "used_by")) {
+      sql.exec("ALTER TABLE pairings ADD COLUMN used_by TEXT");
+    }
     if (version >= 0) sql.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
 
@@ -142,7 +146,7 @@ export class Account extends DurableObject<Env> {
     return {
       get: (hash) => sql.exec<PairingRow & Record<string, SqlStorageValue>>("SELECT * FROM pairings WHERE code_hash = ?", hash).toArray()[0],
       insert: (row) => void sql.exec("INSERT INTO pairings (code_hash, expires_at, used_at) VALUES (?, ?, ?)", row.code_hash, row.expires_at, row.used_at),
-      markUsed: (hash, at) => void sql.exec("UPDATE pairings SET used_at = ? WHERE code_hash = ?", at, hash),
+      markUsed: (hash, at, by) => void sql.exec("UPDATE pairings SET used_at = ?, used_by = ? WHERE code_hash = ?", at, by, hash),
       prune: (before) => void sql.exec("DELETE FROM pairings WHERE expires_at < ?", before),
       pending: (now) => sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pairings WHERE used_at IS NULL AND expires_at > ?", now).one().n,
       cancel: () => void sql.exec("DELETE FROM pairings WHERE used_at IS NULL"),
@@ -168,8 +172,14 @@ export class Account extends DurableObject<Env> {
       const existing = this.row(device.id);
       if (!mayPairAs(existing) || keyChanged(existing?.public_key, device.publicKey)) return fail(409, "device key changed");
       if (!existing && this.rows().length >= MAX_DEVICES) return fail(403, `device limit reached (${MAX_DEVICES})`);
-      if (redeemPairing(this.pairings(), codeHash, now) !== "ok") return fail(401, "pairing code is not valid or has expired");
-      return this.register(device, 0, deviceExpiry(Math.floor(now / 1000)));
+      const verdict = redeemPairing(this.pairings(), codeHash, now, redeemer(device));
+      // The same phone again (its first reply was lost): the same registration, its end unchanged.
+      // Gone since (revoked, or lapsed) means it is no longer paired: a new code is needed.
+      if (verdict === "again") return existing ? json({ ok: true, gen: existing.gen, expiresAt: existing.expires_at }) : fail(401, "pairing code is not valid or has expired");
+      if (verdict !== "ok") return fail(401, "pairing code is not valid or has expired");
+      const registered = this.register(device, 0, deviceExpiry(Math.floor(now / 1000)));
+      await this.scheduleExpiry();
+      return registered;
     }
     return fail(404, "not found");
   }
@@ -181,6 +191,20 @@ export class Account extends DurableObject<Env> {
     const key = newSigningKey();
     await this.ctx.storage.put(SIGNING_KEY, key);
     return key;
+  }
+
+  /** Wakes the object when the next pairing ends, so a phone that stays connected (its pings
+   * never wake the object) is cut off on time instead of at the next frame anyone sends. */
+  private async scheduleExpiry(): Promise<void> {
+    if (this.mode !== "self") return;
+    const next = nextExpiryMs(this.ctx.storage.sql.exec<{ expires_at: number }>("SELECT expires_at FROM devices WHERE expires_at > 0").toArray(), Math.floor(Date.now() / 1000));
+    if (next === null) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(next);
+  }
+
+  async alarm(): Promise<void> {
+    if (this.expire()) this.broadcastPresence();
+    await this.scheduleExpiry();
   }
 
   /** Paired devices whose 30 days are over stop being devices: row gone, socket closed like a revoke. */
@@ -296,6 +320,8 @@ export class Account extends DurableObject<Env> {
     pair[1].serializeAttachment({ device, ...bucket, joinedAt: now, exp: this.row(device)?.expires_at ?? 0 } satisfies Attachment);
     this.ctx.storage.sql.exec("UPDATE devices SET last_seen = ?, host = COALESCE(?, host) WHERE id = ?", now, host, device);
     this.broadcastPresence();
+    // A paired phone connected: its end is on the alarm (also for pairings made before the alarm existed).
+    if ((this.row(device)?.expires_at ?? 0) > 0) this.ctx.waitUntil(this.scheduleExpiry());
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -328,6 +354,10 @@ export class Account extends DurableObject<Env> {
     }
     if (frame.kind === "notify") return this.notify(frame, ws, att.device);
     if (this.reap(frame.to)) this.broadcastPresence();
+    // A target whose pairing ended before the alarm ran gets nothing more: it is cut off now.
+    const nowS = Math.floor(now / 1000);
+    const lapsed = this.ctx.getWebSockets(frame.to).some((s) => credentialExpired({ expires_at: (s.deserializeAttachment() as Attachment | null)?.exp ?? 0 }, nowS));
+    if (lapsed && this.expire()) this.broadcastPresence();
     const targets = this.ctx.getWebSockets(frame.to).filter((s) => this.live(s, now));
     if (targets.length === 0) return this.send(ws, undeliverableFrame(frame.to, "offline", frame.ref));
     const out = forwardFrame(att.device, frame.to, frame.body);

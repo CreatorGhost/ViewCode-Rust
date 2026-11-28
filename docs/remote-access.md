@@ -170,7 +170,8 @@ then waits 60 s), so a replayable upgrade is not safe; the relay would also need
 0-RTT zone setting.
 
 The client pings every 25 s and treats the socket as dead when nothing arrives within 10 s of a
-ping, or when a frame can't be written within 10 s. Every 2 s it compares the wall clock with
+ping, or when a frame can't be written within 10 s. The phone (`mobile/src/connect/socket-core.ts`)
+uses the same ping and deadline. Every 2 s it compares the wall clock with
 the monotonic one (which, like tokio's timers, stands still while the computer sleeps); a jump
 of more than 10 s means it slept, and it reconnects at once. At most 512 frames wait for the
 socket; past that a send fails at once (`Too much is waiting to go to the relay.`).
@@ -591,8 +592,9 @@ state is unchanged.
 Reach this computer from the phone through a relay on the user's **own** Cloudflare account.
 The setup flow is ViewCode's, step for step; the relay, frames and encryption are this app's.
 The pieces: `src-tauri/src/quick_connect/`, the Worker's self-hosted mode
-(`relay/src/self.ts`), the IPC below, and the desktop screens ([below](#the-screens)). The
-phone's side of pairing is not built yet ([what remains](#what-remains)).
+(`relay/src/self.ts`), the IPC below, the desktop screens ([below](#the-screens)) and the
+phone's side ([below](#the-phone)). What can break and what handles it:
+[phone-reliability.md](phone-reliability.md).
 
 ### The flow, and the command behind each step
 
@@ -714,7 +716,26 @@ with `online`, `lastSeen` and `expiresAt` (the relay's own figure, from presence
 listing one whose pairing is over. This computer's own registration has no fixed end.
 
 Revoking a phone deletes its relay registration (its credential stops working at once and its
-socket closes with `4001`), its grant and its row. Links and tokens are never logged or printed.
+socket closes with `4001`), its grant, its row and its claim on the code it spent. Links and
+tokens are never logged or printed.
+
+**Repeats are safe.** The device that spent a code may send it again when its reply was lost:
+the relay gives the same registration back (same end) for 10 minutes past the code's expiry
+(`REDEEM_AGAIN_MS`, `pairings.used_by`, relay schema 6), and the desktop answers `pair.redeem`
+with the phone's *current* scope, granting nothing new (never wider than what the user left
+it, nothing once removed or blocked). Any other device gets the usual refusal.
+
+**On time.** The relay's object sets an alarm for the next pairing end, so a phone that stays
+connected and idle (its pings never wake the object) is cut off when its 30 days end, and a
+frame sent to a lapsed device ends it at once. At launch with Quick connect on, the desktop
+cancels the relay's copies of codes shown before the restart (its ledger is in memory), so a
+phone scanning one is refused at the relay instead of being left half paired.
+
+**Signed out by its own relay.** If the relay refuses this computer's token (its row was lost:
+storage reset, the Worker recreated), the computer registers again with the host secret by
+itself, waiting 1 s, 2 s… up to 60 s with jitter (`quick_connect::relay_signed_out`). A refused
+secret ends that with "The relay does not accept this computer's secret. Redeploy with a new
+secret to fix it."
 
 ### Connection choices and the older relay
 
@@ -775,17 +796,42 @@ encrypted; ViewCode's is not), paired phones and the removals live behind inline
 rather than native dialogs, and the ⋯ menu also offers Turn on and Remove from this computer
 only. Spec: `tests/quick-connect.spec.ts`.
 
+### The phone
+
+`mobile/src/connect/quick-connect.ts` (pure, tested in node and by `relay/test/e2e.test.ts`),
+`computers.ts` and the route `mobile/src/app/quick-connect.tsx`:
+
+- The system Camera opens the QR code's `pandacode://quick-connect?…` link, which expo-router
+  routes to the Pair screen with its fields; a copied link can also be pasted there (from
+  sign-in or Settings → Computers). Every field is checked (`v=1`, an `https://host` relay with
+  no path, a 43-character token, a UUID host, a 32-byte key); the screen names the computer and
+  asks first. Nothing is sent before Pair.
+- Pair registers with the link's relay (`POST /v1/self/pair`, the relay code, retried when the
+  relay can't be reached), saves the computer (relay, host id, pinned key, this phone's device
+  id there, token, end) in the secure store, makes it the connection in use, waits for presence
+  to list the host under the pinned key, and sends `pair.redeem` with the host code, retrying
+  while the host is offline or a reply is lost (60 s). An interrupted pairing (app closed)
+  finishes on the next connect: only the derived host code is kept until then.
+- Several computers can be paired; one is in use (`connect.chooseComputer`), and PandaCode
+  Connect (GitHub) stays available beside them. Pairing the same computer again keeps its
+  record and device id. Forgetting one tells its relay (`DELETE /v1/devices/<self>`).
+- Only the pinned host is talked to: presence is narrowed to it and this phone, and the same
+  id under another key is never used ("This computer's identity changed since you paired…").
+- The connection is shown in words: Connecting…, Connected, Reconnecting…, The computer is
+  offline, Pairing ended after 30 days…, This phone was removed on the computer…. A `4001`
+  stops retrying; which of the last two is told from the token's end and the close reason.
+- No GitHub sign-in, no token refresh (it could not extend the pairing), and no push
+  registration (a self-hosted relay has no APNs or FCM keys).
+
 ### What remains
 
-- The mobile app: scan or open the link, use the link's relay address instead of the build's,
-  call `/v1/self/pair`, pin the host key from the link, send `pair.redeem` with the host code,
-  and keep several environments. It needs no GitHub sign-in for a paired relay.
+- An in-app QR scanner (needs `expo-camera`) and a network-change signal on the phone (needs a
+  NetInfo module) to reconnect at once on a Wi-Fi ↔ cellular switch instead of within 35 s.
 - The Node checksums (above) and a live smoke test of the pinned wrangler against Cloudflare.
 - Creating a missing workers.dev subdomain for the user (ViewCode does it through
   Cloudflare's API with wrangler's token); here setup asks the person to create one.
 - A local listener for Same Wi-Fi, and `tailscale serve` on top of it behind one explicit
   "Turn on" command with an injectable binary path.
-- Reconnecting on its own after the relay signs this computer out (today: turn it on again).
 - Push notifications through a relay of one's own: it has no APNs or FCM keys, so it stores
   registrations and sends nothing.
 

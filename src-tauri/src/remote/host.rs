@@ -1421,7 +1421,8 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::PutImage(chunk) => images::put(app, from, chunk).await,
         Call::Send { session_id, text, image_ids } => {
-            allow_task_mode(&local_task(&state, &session_id).await?.mode, None, full_access)?;
+            let task = local_task(&state, &session_id).await?;
+            allow_task_mode(&task.mode, None, full_access)?;
             // Only images this caller just sent; they are now this task's.
             images::claim(app, from, &image_ids)?;
             // Like Enter in the composer: a running task queues the message.
@@ -1436,6 +1437,8 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                     return Ok(json!({"queued": true}));
                 }
             }
+            // A new turn: an agent that is off or blocked here is refused, naming this computer.
+            start::admit_turn(&task.provider)?;
             crate::send_message(app.clone(), state, session_id, text, Some(image_ids), None).await?;
             let _ = app.emit("sessions-changed", ());
             Ok(json!({"queued": false}))

@@ -49,7 +49,7 @@ const REPLACED: u16 = 4000;
 const REVOKED: u16 = 4001;
 
 #[derive(Debug, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Closed { up: Duration, code: Option<u16> },
     /// The computer slept: the socket is surely dead, so reconnect at once.
     Woke,
@@ -80,8 +80,8 @@ fn slept(wall: Option<Duration>, monotonic: Duration) -> bool {
     wall.is_some_and(|wall| wall > monotonic + SLEPT)
 }
 
-/// Whether a ping sent at `since` went unanswered too long.
-fn unanswered(since: Option<Instant>, now: Instant) -> bool {
+/// Whether a ping sent at `since` went unanswered too long. Tokio's clock, so a test can drive it.
+fn unanswered(since: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
     since.is_some_and(|since| now.saturating_duration_since(since) > PONG)
 }
 
@@ -186,21 +186,73 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
         Ok(Err(tungstenite::Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403) => return Outcome::Unauthorized,
         _ => return Outcome::Failed,
     };
-    let opened = Instant::now();
+    drive(&AppLink { app, generation }, stream, hosting).await
+}
+
+/// What an open relay socket needs from the app. The app's is [`AppLink`]; tests drive
+/// [`drive`] against an in-memory relay with their own (`quick_connect_stream_tests.rs`).
+pub(super) trait Link {
+    /// The socket is open and `outbox` feeds it. Returns whether hosting is on now, or None
+    /// when this socket is no longer the current one.
+    fn opened(&self, outbox: mpsc::Sender<String>) -> Option<bool>;
+    /// A text frame from the relay.
+    fn frame(&self, text: &str);
+    /// Time to renew event subscriptions.
+    fn renew(&self);
+    /// Time to check whether the token is due for a refresh.
+    fn refresh(&self);
+}
+
+struct AppLink<'a> {
+    app: &'a tauri::AppHandle,
+    generation: u64,
+}
+
+impl Link for AppLink<'_> {
+    fn opened(&self, outbox: mpsc::Sender<String>) -> Option<bool> {
+        let host_enabled = {
+            let state = remote(self.app);
+            let mut inner = state.lock();
+            if inner.generation != self.generation {
+                return None;
+            }
+            inner.outbox = Some(outbox);
+            inner.connected = true;
+            inner.settings.host_enabled
+        };
+        super::diagnostics::record("socket.open", "");
+        emit_status(self.app);
+        Some(host_enabled)
+    }
+
+    fn frame(&self, text: &str) {
+        frame(self.app, text);
+    }
+
+    fn renew(&self) {
+        mirror::subscribe_soon(self.app);
+    }
+
+    fn refresh(&self) {
+        let token = remote(self.app).lock().token.clone();
+        if let Some(token) = token.filter(|token| config::needs_refresh(token, chrono::Utc::now().timestamp())) {
+            tauri::async_runtime::spawn(refresh_token(self.app.clone(), token));
+        }
+    }
+}
+
+/// Runs an open socket until it ends: frames both ways, a ping every 25 s that anything
+/// must answer within 10 s, a write that can't go out in 10 s, and a wake from sleep all end
+/// it. `hosting` is the flag the upgrade advertised.
+pub(super) async fn drive<S, L>(link: &L, stream: S, hosting: bool) -> Outcome
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, tungstenite::Error>> + futures_util::Sink<Message> + Unpin,
+    L: Link,
+{
+    let opened = tokio::time::Instant::now();
     let (mut write, mut read) = stream.split();
     let (tx, mut rx) = mpsc::channel::<String>(OUTBOX);
-    let host_enabled = {
-        let state = remote(app);
-        let mut inner = state.lock();
-        if inner.generation != generation {
-            return Outcome::Failed;
-        }
-        inner.outbox = Some(tx);
-        inner.connected = true;
-        inner.settings.host_enabled
-    };
-    super::diagnostics::record("socket.open", "");
-    emit_status(app);
+    let Some(host_enabled) = link.opened(tx) else { return Outcome::Failed };
     let closed = |code| Outcome::Closed { up: opened.elapsed(), code };
     // Hosting was toggled while connecting, before the outbox could carry it.
     if host_enabled != hosting && !send(&mut write, Message::text(json!({"kind": "host", "enabled": host_enabled}).to_string())).await {
@@ -213,16 +265,11 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
     // The first tick is now: a token is checked at connect, then every 12 h.
     let mut refresh = tokio::time::interval(REFRESH);
     // An unanswered ping, and the clocks at the last check.
-    let mut pinged: Option<Instant> = None;
-    let (mut wall, mut monotonic) = (SystemTime::now(), Instant::now());
+    let mut pinged: Option<tokio::time::Instant> = None;
+    let (mut wall, mut monotonic) = (SystemTime::now(), tokio::time::Instant::now());
     loop {
         tokio::select! {
-            _ = refresh.tick() => {
-                let token = remote(app).lock().token.clone();
-                if let Some(token) = token.filter(|token| config::needs_refresh(token, chrono::Utc::now().timestamp())) {
-                    tauri::async_runtime::spawn(refresh_token(app.clone(), token));
-                }
-            }
+            _ = refresh.tick() => link.refresh(),
             // None once stop() or a restart drops the outbox.
             outgoing = rx.recv() => match outgoing {
                 Some(text) => if !send(&mut write, Message::text(text)).await { return closed(None) },
@@ -231,15 +278,15 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
                     return closed(None);
                 }
             },
-            _ = renew.tick() => mirror::subscribe_soon(app),
+            _ = renew.tick() => link.renew(),
             _ = ping.tick() => {
                 if !send(&mut write, Message::text("ping")).await {
                     return closed(None);
                 }
-                pinged.get_or_insert_with(Instant::now);
+                pinged.get_or_insert_with(tokio::time::Instant::now);
             }
             _ = check.tick() => {
-                let (now_wall, now) = (SystemTime::now(), Instant::now());
+                let (now_wall, now) = (SystemTime::now(), tokio::time::Instant::now());
                 if slept(now_wall.duration_since(wall).ok(), now.duration_since(monotonic)) {
                     return Outcome::Woke;
                 }
@@ -252,7 +299,7 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
                 // Anything from the relay answers the ping.
                 pinged = None;
                 match incoming {
-                    Some(Ok(Message::Text(text))) => frame(app, text.as_str()),
+                    Some(Ok(Message::Text(text))) => link.frame(text.as_str()),
                     Some(Ok(Message::Close(close))) => return closed(close.map(|frame| u16::from(frame.code))),
                     Some(Err(_)) | None => return closed(None),
                     Some(Ok(_)) => {}
@@ -933,6 +980,10 @@ pub(super) fn send_relay(app: &tauri::AppHandle, to: &str, message: &Value) -> R
 }
 
 #[cfg(test)]
+#[path = "quick_connect_stream_tests.rs"]
+mod quick_connect_stream_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1020,7 +1071,7 @@ mod tests {
         assert!(!slept(Some(s(11)), s(2)), "a small clock correction");
         assert!(slept(Some(s(3600)), s(2)), "the wall clock ran on while the computer slept");
         assert!(!slept(None, s(2)), "the clock was set back");
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         assert!(!unanswered(None, now));
         assert!(!unanswered(Some(now - s(5)), now));
         assert!(unanswered(Some(now - PONG - s(1)), now));

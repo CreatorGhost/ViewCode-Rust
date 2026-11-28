@@ -233,6 +233,12 @@ impl Grants {
         Ok(self.grant_at_least(peer, granted))
     }
 
+    /// The scope a device that repeats a code it already spent holds now; none when it has
+    /// none (removed, or blocked since).
+    fn repeated(&self, peer: &Peer) -> Option<Scope> {
+        Some(self.scope_of(peer)).filter(|scope| !matches!(scope, Scope::Pending | Scope::Blocked))
+    }
+
     /// Gives `peer` the granted scope unless it already has a wider one.
     fn grant_at_least(&mut self, peer: &Peer, granted: Scope) -> Scope {
         let current = self.scope_of(peer);
@@ -364,7 +370,13 @@ pub(crate) fn redeem(app: &tauri::AppHandle, device: &str, params: &Value) -> Re
         if with(&snap.dir, |grants| grants.blocks(device)) {
             return Err(INVALID_CODE.into());
         }
-        let granted = crate::quick_connect::redeem_host_code(app, code, now).and_then(|scope| Scope::parse(&scope)).map_err(|_| INVALID_CODE)?;
+        let (granted, again) = crate::quick_connect::redeem_host_code(app, code, &peer.id, now).map_err(|_| INVALID_CODE)?;
+        let granted = Scope::parse(&granted).map_err(|_| INVALID_CODE)?;
+        if again {
+            // The phone's first reply was lost: answer with what it has now, never more (the
+            // user may have narrowed it meanwhile), and nothing if it was removed.
+            return with(&snap.dir, |grants| grants.repeated(peer)).map(|scope| json!({"scope": scope.name()})).ok_or_else(|| INVALID_CODE.into());
+        }
         let scope = with(&snap.dir, |grants| grants.grant_at_least(peer, granted));
         crate::quick_connect::paired(app, &peer.id, &peer.name, &peer.platform, &peer.fingerprint, scope.name());
         scope
@@ -479,6 +491,24 @@ mod tests {
         grants.forget("phone");
         grants.forget("nobody");
         assert!(grants.dirty, "the pending note from the last request was removed");
+    }
+
+    #[test]
+    fn a_repeated_pairing_code_answers_the_current_scope_and_never_widens_it() {
+        let mut grants = Grants::default();
+        let phone = granted(&mut grants, "phone", "f1", Scope::Full);
+        assert_eq!(grants.repeated(&phone), Some(Scope::Full));
+        // The user narrowed it after pairing: a repeat does not undo that.
+        grants.set(&phone, Scope::View);
+        assert_eq!(grants.repeated(&phone), Some(Scope::View));
+        grants.set(&phone, Scope::Blocked);
+        assert_eq!(grants.repeated(&phone), None);
+        grants.forget("phone");
+        assert_eq!(grants.repeated(&phone), None);
+        // Another key under the same id is someone else.
+        let phone = granted(&mut grants, "phone", "f1", Scope::Control);
+        assert_eq!(grants.repeated(&peer("phone", "f2")), None);
+        assert_eq!(grants.repeated(&phone), Some(Scope::Control));
     }
 
     #[test]
